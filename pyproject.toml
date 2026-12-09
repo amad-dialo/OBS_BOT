@@ -1,0 +1,21 @@
+[project]
+name = "obs-accounting-automation"
+version = "0.1.0"
+description = "OceanBlue Seafood (OBS) accounting automation — R1 Zalo intake, VLM extraction & seal verification"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7.0",
+    "python-dotenv>=1.0.1",
+    "google-genai>=1.0.0",
+    "openai>=1.50.0",
+    "pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
