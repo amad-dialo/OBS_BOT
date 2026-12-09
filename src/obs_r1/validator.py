@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
-from typing import Optional
+from typing import Any, Optional
 
 from obs_r1.schemas import (
     DocumentType,
@@ -23,12 +24,70 @@ _CAPTION_RE = re.compile(
     r"(?P<store>\d{3,6})\s*[-_/\s]\s*(?P<day>\d{1,2})[./-](?P<month>\d{1,2})(?:[./-](?P<year>\d{2,4}))?"
 )
 
-# Matches international/thousands comma format: "8,450", "12,000", "1,250,000", "1,250.50"
-_THOUSANDS_COMMA_RE = re.compile(r"^\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
-# Matches Vietnamese thousands dot + decimal comma: "1.250,50"
-_VN_DOT_THOUSANDS_RE = re.compile(r"^\d{1,3}(?:\.\d{3})+,\d+$")
-# Matches simple decimal comma with 1-2 decimal digits (not 3-digit thousands): "8,5", "8,45"
+# Comma as thousands separator: "8,450", "12,000", "1,250,000", "1,250.50"
+_THOUSANDS_COMMA_RE = re.compile(r"^\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?$")
+# Dot as thousands separator: "1.250", "1.250.000", "1.250,50", "8.450"
+_THOUSANDS_DOT_RE = re.compile(r"^\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?$")
+# Simple decimal comma with 1-2 decimal digits: "8,5", "8,45"
 _SHORT_DECIMAL_COMMA_RE = re.compile(r"^\d+,\d{1,2}$")
+# Simple decimal dot with 1-2 decimal digits: "6.2", "8.45"
+_SHORT_DECIMAL_DOT_RE = re.compile(r"^\d+\.\d{1,2}$")
+
+_OBS_SUPPLIER_MARKERS = (
+    "hai san dai duong xanh",
+    "oceanblue",
+    "ocean blue",
+    "2004819",
+)
+
+_STOPWORD_STORE_TOKENS = {"fm", "fm+", "freshmart", "freshmart+", "cua", "hang", "kho", "chi", "nhanh"}
+
+
+def _normalize_text(text: Optional[str]) -> str:
+    """Lowercase, map Vietnamese đ->d, strip combining diacritics, collapse whitespace."""
+    if not text:
+        return ""
+    replaced = text.replace("đ", "d").replace("Đ", "d")
+    decomposed = unicodedata.normalize("NFKD", replaced)
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return re.sub(r"\s+", " ", stripped).strip().lower()
+
+
+def is_obs_supplier(supplier_name: Optional[str]) -> bool:
+    """Verify the printed supplier matches OceanBlue Seafood (Hải Sản Đại Dương Xanh)."""
+    norm = _normalize_text(supplier_name)
+    if not norm:
+        return False
+    return any(marker in norm for marker in _OBS_SUPPLIER_MARKERS)
+
+
+def _seal_store_matches(
+    stamp_store: Optional[str],
+    store_code: Optional[str],
+    store_name: Optional[str],
+) -> bool:
+    """Return True if stamp_store is consistent with printed store_code / store_name."""
+    norm_stamp = _normalize_text(stamp_store)
+    if not norm_stamp:
+        return True  # Nothing printed in stamp_store to contradict
+
+    if store_code and store_code.strip() in norm_stamp:
+        return True
+
+    norm_name = _normalize_text(store_name)
+    if not norm_name:
+        return True
+
+    raw_tokens = re.findall(r"[a-z0-9]+", norm_name)
+    meaningful = [
+        tok for tok in raw_tokens if tok not in _STOPWORD_STORE_TOKENS and tok != (store_code or "").strip()
+    ]
+    if not meaningful:
+        return True
+
+    stamp_tokens = set(re.findall(r"[a-z0-9]+", norm_stamp))
+    matched = sum(1 for tok in meaningful if tok in stamp_tokens or tok in norm_stamp)
+    return (matched / len(meaningful)) >= 0.5
 
 
 def parse_zalo_caption(caption: Optional[str], reference_year: Optional[int] = None) -> ParsedCaption:
@@ -66,15 +125,17 @@ def parse_zalo_caption(caption: Optional[str], reference_year: Optional[int] = N
 
 
 def parse_vn_quantity(raw_qty: str) -> Optional[Decimal]:
-    """Parse FreshMart+ quantities where ',' is the thousands separator (e.g., '8,450' -> 8450).
+    """Parse FreshMart+ quantities where both ',' and '.' with 3-digit groups are thousands separators.
 
-    Supported formats:
-    - '8,450'      -> Decimal('8450')
-    - '12,000'     -> Decimal('12000')
-    - '1,250.50'   -> Decimal('1250.50')
-    - '1.250,50'   -> Decimal('1250.50')
-    - '8,5'        -> Decimal('8.5')
-    - '6.2'        -> Decimal('6.2')
+    Examples:
+    - '8,450'     -> Decimal('8450')
+    - '12,000'    -> Decimal('12000')
+    - '1.250'     -> Decimal('1250')
+    - '1.250.000' -> Decimal('1250000')
+    - '1,250.50'  -> Decimal('1250.50')
+    - '1.250,50'  -> Decimal('1250.50')
+    - '8,5'       -> Decimal('8.5')
+    - '6.2'       -> Decimal('6.2')
     """
     if not raw_qty:
         return None
@@ -84,12 +145,14 @@ def parse_vn_quantity(raw_qty: str) -> Optional[Decimal]:
 
     if _THOUSANDS_COMMA_RE.match(cleaned):
         normalized = cleaned.replace(",", "")
-    elif _VN_DOT_THOUSANDS_RE.match(cleaned):
+    elif _THOUSANDS_DOT_RE.match(cleaned):
         normalized = cleaned.replace(".", "").replace(",", ".")
     elif _SHORT_DECIMAL_COMMA_RE.match(cleaned):
         normalized = cleaned.replace(",", ".")
-    else:
+    elif _SHORT_DECIMAL_DOT_RE.match(cleaned) or cleaned.isdigit():
         normalized = cleaned
+    else:
+        return None
 
     try:
         val = Decimal(normalized)
@@ -121,13 +184,16 @@ def normalize_po_single(po: Optional[str]) -> Optional[str]:
 def evaluate_seal(
     seal: Optional[SealExtraction],
     expected_pos: list[str],
+    expected_date: Optional[date],
+    expected_store_code: Optional[str],
+    expected_store_name: Optional[str],
     seal_confidence_threshold: float,
     issues: list[ValidationIssue],
 ) -> SealStatus:
     if seal is None or not seal.has_seal:
         issues.append(
             ValidationIssue(
-                code=R1ErrorCode.SEAL_MISSING,
+                code=R1ErrorCode.FLAG_NO_SEAL,
                 severity="ERROR",
                 message="No FreshMart+ 'ĐÃ NHẬN HÀNG' receiving seal detected on phiếu.",
             )
@@ -154,6 +220,8 @@ def evaluate_seal(
         )
         return SealStatus.INCOMPLETE_SEAL
 
+    needs_review = False
+
     norm_stamp_po = normalize_po_single(seal.stamp_po_number)
     if expected_pos and norm_stamp_po and norm_stamp_po not in expected_pos:
         issues.append(
@@ -163,7 +231,30 @@ def evaluate_seal(
                 message=f"Stamp PO ({norm_stamp_po}) does not match printed PO(s) ({', '.join(expected_pos)}).",
             )
         )
-        return SealStatus.NEEDS_REVIEW
+        needs_review = True
+
+    if expected_date and seal.stamp_date and seal.stamp_date != expected_date:
+        issues.append(
+            ValidationIssue(
+                code=R1ErrorCode.SEAL_DATE_MISMATCH,
+                severity="WARNING",
+                message=f"Stamp date ({seal.stamp_date}) does not match printed Ngày thực hiện ({expected_date}).",
+            )
+        )
+        needs_review = True
+
+    if seal.stamp_store and not _seal_store_matches(seal.stamp_store, expected_store_code, expected_store_name):
+        issues.append(
+            ValidationIssue(
+                code=R1ErrorCode.SEAL_STORE_MISMATCH,
+                severity="WARNING",
+                message=(
+                    f"Stamp store ({seal.stamp_store!r}) does not match printed store "
+                    f"({expected_store_code or ''} {expected_store_name or ''})."
+                ),
+            )
+        )
+        needs_review = True
 
     if seal.seal_confidence < seal_confidence_threshold:
         issues.append(
@@ -173,9 +264,9 @@ def evaluate_seal(
                 message=f"Seal confidence ({seal.seal_confidence:.2f}) is below threshold ({seal_confidence_threshold:.2f}).",
             )
         )
-        return SealStatus.NEEDS_REVIEW
+        needs_review = True
 
-    return SealStatus.VERIFIED
+    return SealStatus.NEEDS_REVIEW if needs_review else SealStatus.VERIFIED
 
 
 def validate_and_triage(
@@ -186,20 +277,16 @@ def validate_and_triage(
     zalo_caption: Optional[str] = None,
     zalo_message_id: Optional[str] = None,
     received_at: Optional[datetime] = None,
+    raw_model_response: Optional[dict[str, Any]] = None,
     extraction_confidence_threshold: float = 0.80,
     seal_confidence_threshold: float = 0.80,
 ) -> R1PageResult:
-    """Validate a single extracted page.
-
-    NOTE: For multi-page phiếu (total_pages > 1), seal verification is deferred until
-    all pages are assembled in `PhieuAggregator` because FreshMart+ normally stamps
-    only the final page.
-    """
+    """Validate a single extracted page and emit R2-aligned status & error codes."""
     issues: list[ValidationIssue] = []
     ref_year = raw.ngay_thuc_hien.year if raw.ngay_thuc_hien else None
     parsed_caption = parse_zalo_caption(zalo_caption, reference_year=ref_year)
 
-    # Non-document chatter/photos -> safely ignore
+    # Non-document chatter/photos -> rejected
     if raw.document_type == DocumentType.NON_DOCUMENT:
         issues.append(
             ValidationIssue(
@@ -216,9 +303,10 @@ def validate_and_triage(
             model=model,
             caption=parsed_caption,
             raw=raw,
+            raw_model_response=raw_model_response,
             line_items=[],
             seal_status=SealStatus.MISSING_SEAL,
-            status=R1Status.IGNORED,
+            status=R1Status.REJECTED,
             issues=issues,
         )
 
@@ -239,13 +327,14 @@ def validate_and_triage(
             model=model,
             caption=parsed_caption,
             raw=raw,
+            raw_model_response=raw_model_response,
             line_items=[],
             seal_status=SealStatus.NEEDS_REVIEW,
-            status=R1Status.NEEDS_HUMAN_TRIAGE,
+            status=R1Status.NEEDS_REVIEW,
             issues=issues,
         )
 
-    # Unreadable photo -> hold for review / ask driver to retake
+    # Unreadable photo -> needs_review
     if raw.document_type == DocumentType.UNREADABLE or raw.is_blurry_or_cropped:
         issues.append(
             ValidationIssue(
@@ -262,9 +351,10 @@ def validate_and_triage(
             model=model,
             caption=parsed_caption,
             raw=raw,
+            raw_model_response=raw_model_response,
             line_items=[],
             seal_status=SealStatus.NEEDS_REVIEW,
-            status=R1Status.HOLD_REVIEW,
+            status=R1Status.NEEDS_REVIEW,
             issues=issues,
         )
 
@@ -294,14 +384,24 @@ def validate_and_triage(
     # Required header fields
     if not raw.so_phieu:
         issues.append(
-            ValidationIssue(code=R1ErrorCode.MISSING_SO_PHIEU, severity="ERROR", message="Missing Số Phiếu.")
+            ValidationIssue(code=R1ErrorCode.MISSING_PHIEU_NO, severity="ERROR", message="Missing Số Phiếu.")
         )
 
-    # Strictly extract PO numbers from Số đơn hàng ONLY (never mix in Delivery Note)
+    # Strictly extract PO numbers from Số đơn hàng ONLY (never Delivery Note)
     po_numbers = extract_po_numbers(raw.so_don_hang)
     if not po_numbers:
         issues.append(
-            ValidationIssue(code=R1ErrorCode.MISSING_PO, severity="ERROR", message="Missing Số đơn hàng (PO).")
+            ValidationIssue(code=R1ErrorCode.NO_PO_NUMBER, severity="ERROR", message="Missing Số đơn hàng (PO).")
+        )
+
+    # Verify OBS supplier when supplier_name is printed
+    if raw.supplier_name and not is_obs_supplier(raw.supplier_name):
+        issues.append(
+            ValidationIssue(
+                code=R1ErrorCode.SUPPLIER_NOT_OBS,
+                severity="ERROR",
+                message=f"Printed supplier {raw.supplier_name!r} does not match OBS (Hải Sản Đại Dương Xanh / 2004819).",
+            )
         )
 
     # Confidence gate
@@ -330,7 +430,7 @@ def validate_and_triage(
         if raw.store_code and parsed_caption.store_code and raw.store_code != parsed_caption.store_code:
             issues.append(
                 ValidationIssue(
-                    code=R1ErrorCode.CAPTION_STORE_MISMATCH,
+                    code=R1ErrorCode.STORE_MISMATCH,
                     severity="WARNING",
                     message=(
                         f"Caption store ({parsed_caption.store_code}) differs from "
@@ -353,7 +453,6 @@ def validate_and_triage(
     dedup_key = f"{raw.so_phieu}:p{raw.page_number or 1}" if raw.so_phieu else None
     is_multipage = bool(raw.total_pages and raw.total_pages > 1)
 
-    # For multi-page phiếu, defer final missing-seal flagging to PhieuAggregator
     if is_multipage:
         issues.append(
             ValidationIssue(
@@ -366,29 +465,33 @@ def validate_and_triage(
             )
         )
         if raw.seal and raw.seal.has_seal:
-            seal_status = evaluate_seal(raw.seal, po_numbers, seal_confidence_threshold, issues)
+            seal_status = evaluate_seal(
+                seal=raw.seal,
+                expected_pos=po_numbers,
+                expected_date=raw.ngay_thuc_hien,
+                expected_store_code=raw.store_code,
+                expected_store_name=raw.store_name,
+                seal_confidence_threshold=seal_confidence_threshold,
+                issues=issues,
+            )
         else:
             seal_status = SealStatus.PENDING_ALL_PAGES
     else:
-        seal_status = evaluate_seal(raw.seal, po_numbers, seal_confidence_threshold, issues)
+        seal_status = evaluate_seal(
+            seal=raw.seal,
+            expected_pos=po_numbers,
+            expected_date=raw.ngay_thuc_hien,
+            expected_store_code=raw.store_code,
+            expected_store_name=raw.store_name,
+            seal_confidence_threshold=seal_confidence_threshold,
+            issues=issues,
+        )
 
-    blocking_codes = {
-        R1ErrorCode.INVALID_QUANTITY,
-        R1ErrorCode.NO_LINE_ITEMS,
-        R1ErrorCode.MISSING_SO_PHIEU,
-        R1ErrorCode.MISSING_PO,
-        R1ErrorCode.LOW_EXTRACTION_CONFIDENCE,
-    }
-    has_blocking_error = any(i.code in blocking_codes for i in issues)
-
-    if has_blocking_error or seal_status == SealStatus.NEEDS_REVIEW:
-        status = R1Status.HOLD_REVIEW
-    elif is_multipage:
-        status = R1Status.PENDING_PAGES
-    elif seal_status in (SealStatus.MISSING_SEAL, SealStatus.INCOMPLETE_SEAL):
-        status = R1Status.FLAG_NO_SEAL
+    has_review_issue = any(i.severity in ("WARNING", "ERROR") for i in issues)
+    if is_multipage or has_review_issue or seal_status != SealStatus.VERIFIED:
+        status = R1Status.NEEDS_REVIEW
     else:
-        status = R1Status.READY_FOR_R2
+        status = R1Status.EXTRACTED
 
     return R1PageResult(
         source_file=source_file,
@@ -398,6 +501,7 @@ def validate_and_triage(
         model=model,
         caption=parsed_caption,
         raw=raw,
+        raw_model_response=raw_model_response,
         line_items=normalized_items,
         seal_status=seal_status,
         status=status,

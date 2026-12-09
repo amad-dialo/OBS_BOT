@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 class DocumentType(str, Enum):
     PHIEU_NHAP_KHO = "PHIEU_NHAP_KHO"
     OTHER_DOCUMENT = "OTHER_DOCUMENT"  # e.g. phiếu trả hàng, hoá đơn -> route to human review
-    NON_DOCUMENT = "NON_DOCUMENT"      # chatter, trucks, seafood boxes -> ignore
+    NON_DOCUMENT = "NON_DOCUMENT"      # chatter, trucks, seafood boxes -> rejected/ignored
     UNREADABLE = "UNREADABLE"
 
 
@@ -24,34 +24,37 @@ class SealStatus(str, Enum):
 
 
 class R1Status(str, Enum):
-    """Canonical R1 status shared with R2 and the OBS review queue."""
-    READY_FOR_R2 = "READY_FOR_R2"              # All pages present, valid extraction, seal verified
-    PENDING_PAGES = "PENDING_PAGES"            # Multi-page phiếu; waiting for remaining page(s)
-    FLAG_NO_SEAL = "FLAG_NO_SEAL"              # Complete phiếu, but seal missing/incomplete -> notify OBS
-    HOLD_REVIEW = "HOLD_REVIEW"                # Unreadable, low confidence, or field mismatch -> Minh reviews
-    NEEDS_HUMAN_TRIAGE = "NEEDS_HUMAN_TRIAGE"  # OTHER_DOCUMENT (phiếu trả hàng, hoá đơn, etc.) -> human reviews
-    IGNORED = "IGNORED"                        # NON_DOCUMENT chatter/photos
+    """Canonical R1 status aligned 1:1 with R2 `phieu.status`."""
+    EXTRACTED = "extracted"          # Complete, valid, seal & supplier verified -> ready for R2
+    NEEDS_REVIEW = "needs_review"    # Missing seal, mismatches, low confidence, pending pages, or other doc
+    CONFIRMED = "confirmed"          # Reserved for human confirmation on dashboard
+    REJECTED = "rejected"            # NON_DOCUMENT chatter/photos
 
 
 class R1ErrorCode(str, Enum):
-    """Canonical error/warning codes for R1 -> R2 handoff and UI badges."""
-    NON_PHIEU_IGNORED = "R1_NON_PHIEU_IGNORED"
-    OTHER_DOCUMENT_FOR_REVIEW = "R1_OTHER_DOCUMENT_FOR_REVIEW"
-    IMAGE_UNREADABLE = "R1_IMAGE_UNREADABLE"
-    INVALID_QUANTITY = "R1_INVALID_QUANTITY"
-    NO_LINE_ITEMS = "R1_NO_LINE_ITEMS"
-    MISSING_SO_PHIEU = "R1_MISSING_SO_PHIEU"
-    MISSING_PO = "R1_MISSING_PO"
-    LOW_EXTRACTION_CONFIDENCE = "R1_LOW_EXTRACTION_CONFIDENCE"
-    CAPTION_MISSING_OR_UNPARSED = "R1_CAPTION_MISSING_OR_UNPARSED"
-    CAPTION_STORE_MISMATCH = "R1_CAPTION_STORE_MISMATCH"
-    CAPTION_DATE_MISMATCH = "R1_CAPTION_DATE_MISMATCH"
-    MULTIPAGE_PENDING = "R1_MULTIPAGE_PENDING"
-    SEAL_MISSING = "R1_SEAL_MISSING"
-    SEAL_TEXT_MISMATCH = "R1_SEAL_TEXT_MISMATCH"
-    SEAL_NO_SIGNATURE = "R1_SEAL_NO_SIGNATURE"
-    SEAL_PO_MISMATCH = "R1_SEAL_PO_MISMATCH"
-    SEAL_LOW_CONFIDENCE = "R1_SEAL_LOW_CONFIDENCE"
+    """Canonical `review_reasons` codes shared between R1 and R2."""
+    FLAG_NO_SEAL = "FLAG_NO_SEAL"
+    STORE_MISMATCH = "STORE_MISMATCH"
+    NO_PO_NUMBER = "NO_PO_NUMBER"
+    SEAL_PO_MISMATCH = "SEAL_PO_MISMATCH"
+    SEAL_DATE_MISMATCH = "SEAL_DATE_MISMATCH"
+    SEAL_STORE_MISMATCH = "SEAL_STORE_MISMATCH"
+    SUPPLIER_NOT_OBS = "SUPPLIER_NOT_OBS"
+
+    # Supporting R1 diagnostic codes
+    SEAL_NO_SIGNATURE = "SEAL_NO_SIGNATURE"
+    SEAL_TEXT_MISMATCH = "SEAL_TEXT_MISMATCH"
+    SEAL_LOW_CONFIDENCE = "SEAL_LOW_CONFIDENCE"
+    CAPTION_DATE_MISMATCH = "CAPTION_DATE_MISMATCH"
+    CAPTION_MISSING_OR_UNPARSED = "CAPTION_MISSING_OR_UNPARSED"
+    LOW_EXTRACTION_CONFIDENCE = "LOW_EXTRACTION_CONFIDENCE"
+    IMAGE_UNREADABLE = "IMAGE_UNREADABLE"
+    INVALID_QUANTITY = "INVALID_QUANTITY"
+    NO_LINE_ITEMS = "NO_LINE_ITEMS"
+    MISSING_PHIEU_NO = "MISSING_PHIEU_NO"
+    MULTIPAGE_PENDING = "MULTIPAGE_PENDING"
+    OTHER_DOCUMENT_FOR_REVIEW = "OTHER_DOCUMENT_FOR_REVIEW"
+    NON_PHIEU_IGNORED = "NON_PHIEU_IGNORED"
 
 
 class LineItemRaw(BaseModel):
@@ -126,6 +129,10 @@ class R1PageResult(BaseModel):
     model: str
     caption: ParsedCaption
     raw: PhieuExtractionRaw
+    raw_model_response: Optional[dict[str, Any]] = Field(
+        default=None,
+        description="Verbatim JSON payload returned by the Vision LLM",
+    )
     line_items: list[LineItemNormalized] = Field(default_factory=list)
     seal_status: SealStatus
     status: R1Status
@@ -145,41 +152,56 @@ class R1PageResult(BaseModel):
 
 
 class R2LineItem(BaseModel):
-    """Canonical line-item contract expected by R2 Three-Way Match."""
+    """Canonical line-item contract aligned 1:1 with R2 `phieu_lines` table."""
     stt: Optional[int] = None
-    sku: str = Field(description="FreshMart+ item code (Mã hàng)")
-    name: str = Field(description="Item description (Tên hàng)")
-    quantity: Optional[Decimal] = Field(default=None, description="Normalized numeric quantity")
-    raw_quantity: str = Field(description="Original printed quantity string")
-    uom: str = Field(description="Unit of measure (ĐVT)")
+    item_code: str = Field(description="FreshMart+ item code (Mã hàng)")
+    item_text: str = Field(description="Item description (Tên hàng)")
+    unit: str = Field(description="Unit of measure (ĐVT)")
+    qty_raw: str = Field(description="Original printed quantity string, e.g., '8,450'")
+    qty_received: Optional[Decimal] = Field(default=None, description="Normalized numeric quantity, e.g., 8450")
 
 
 class R1ToR2Handoff(BaseModel):
-    """Canonical document-level output contract from R1 -> R2 (after multi-page assembly)."""
-    so_phieu: Optional[str] = None
+    """Canonical document-level output contract aligned 1:1 with R2 `phieu` + `phieu_lines`."""
+    phieu_no: Optional[str] = Field(default=None, description="Unique Số Phiếu key")
     po_numbers: list[str] = Field(
         default_factory=list,
-        description="Strictly PO number(s) from Số đơn hàng for N:M phiếu ↔ PO linking",
+        description="Strictly PO number(s) from Số đơn hàng (never Delivery Note)",
     )
     delivery_note: Optional[str] = None
+    supplier: Optional[str] = None
     store_code: Optional[str] = None
     store_name: Optional[str] = None
     store_email: Optional[str] = None
     delivery_date: Optional[date] = None
-    supplier_name: Optional[str] = None
+    caption_store_code: Optional[str] = None
+    caption_date: Optional[date] = None
 
+    has_seal: bool = False
+    seal_po_no: Optional[str] = None
+    seal_date: Optional[date] = None
+    seal_store: Optional[str] = None
+    seal_has_signature: bool = False
+    seal_status: SealStatus
+
+    status: R1Status
+    review_reasons: list[R1ErrorCode] = Field(default_factory=list)
+    extraction: Optional[dict[str, Any]] = Field(
+        default=None,
+        description="Raw JSON returned by the model (single dict for 1-page, or {'pages': ...} for multi-page)",
+    )
+    model: str
+    image_path: Optional[str] = Field(default=None, description="Primary/first page image path")
+
+    page_files: list[str] = Field(default_factory=list)
     total_pages: int = 1
     received_pages: list[int] = Field(default_factory=list)
     missing_pages: list[int] = Field(default_factory=list)
-    page_files: list[str] = Field(default_factory=list)
     zalo_message_ids: list[str] = Field(default_factory=list)
-
-    line_items: list[R2LineItem] = Field(default_factory=list)
-    seal_status: SealStatus
-    status: R1Status
-    error_codes: list[R1ErrorCode] = Field(default_factory=list)
-    issues: list[ValidationIssue] = Field(default_factory=list)
     revision: int = Field(default=1, description="Increments when a photo is retaken or a phiếu is re-sent later")
+
+    lines: list[R2LineItem] = Field(default_factory=list)
+    issues: list[ValidationIssue] = Field(default_factory=list)
 
 
 # Backward-compatible alias

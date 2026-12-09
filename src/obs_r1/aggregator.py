@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 from obs_r1.schemas import (
     DocumentType,
@@ -10,18 +10,12 @@ from obs_r1.schemas import (
     R1Status,
     R1ToR2Handoff,
     R2LineItem,
+    SealExtraction,
     SealStatus,
     ValidationIssue,
 )
-
-_BLOCKING_EXTRACTION_CODES = {
-    R1ErrorCode.IMAGE_UNREADABLE,
-    R1ErrorCode.INVALID_QUANTITY,
-    R1ErrorCode.NO_LINE_ITEMS,
-    R1ErrorCode.MISSING_SO_PHIEU,
-    R1ErrorCode.MISSING_PO,
-    R1ErrorCode.LOW_EXTRACTION_CONFIDENCE,
-}
+from obs_r1.state_store import SQLiteStateStore
+from obs_r1.validator import normalize_po_single
 
 _SEAL_STRENGTH_RANK = {
     SealStatus.MISSING_SEAL: 0,
@@ -42,7 +36,7 @@ def _is_usable(page: R1PageResult) -> bool:
     return (
         page.raw.document_type == DocumentType.PHIEU_NHAP_KHO
         and not page.raw.is_blurry_or_cropped
-        and page.status != R1Status.HOLD_REVIEW
+        and R1ErrorCode.IMAGE_UNREADABLE not in {i.code for i in page.issues}
     )
 
 
@@ -58,7 +52,6 @@ def _should_replace(existing: R1PageResult, incoming: R1PageResult) -> bool:
     if incoming_usable and not existing_usable and incoming_seal >= existing_seal:
         return True
 
-    # If quality & seal are at least as good, prefer the newer (or equal-time) arrival
     if incoming_seal >= existing_seal and (incoming_usable or not existing_usable):
         if existing.received_at is None or incoming.received_at is None:
             return True
@@ -67,86 +60,142 @@ def _should_replace(existing: R1PageResult, incoming: R1PageResult) -> bool:
     return False
 
 
+def _pick_best_seal_page(pages: list[R1PageResult]) -> Optional[R1PageResult]:
+    """Return the page holding the strongest seal (VERIFIED > NEEDS_REVIEW > INCOMPLETE > any)."""
+    sealed = [p for p in pages if p.raw.seal and p.raw.seal.has_seal]
+    if not sealed:
+        return None
+    return max(sealed, key=lambda p: _SEAL_STRENGTH_RANK[p.seal_status])
+
+
+def _extract_seal_fields(seal: Optional[SealExtraction]) -> tuple[bool, Optional[str], Any, Optional[str], bool]:
+    if seal is None or not seal.has_seal:
+        return False, None, None, None, False
+    seal_po_no = normalize_po_single(seal.stamp_po_number) or seal.stamp_po_number
+    return (
+        True,
+        seal_po_no,
+        seal.stamp_date,
+        seal.stamp_store,
+        bool(seal.has_handwritten_signature),
+    )
+
+
 def _single_item_handoff(page: R1PageResult) -> R1ToR2Handoff:
-    """Build a standalone handoff for IGNORED, NEEDS_HUMAN_TRIAGE, or unkeyed HOLD_REVIEW pages."""
-    items = [
+    """Build a standalone handoff for REJECTED, OTHER_DOCUMENT, or unkeyed NEEDS_REVIEW pages."""
+    lines = [
         R2LineItem(
             stt=item.stt,
-            sku=item.ma_hang,
-            name=item.ten_hang,
-            quantity=item.quantity,
-            raw_quantity=item.raw_quantity,
-            uom=item.uom,
+            item_code=item.ma_hang,
+            item_text=item.ten_hang,
+            unit=item.uom,
+            qty_raw=item.raw_quantity,
+            qty_received=item.quantity,
         )
         for item in page.line_items
     ]
-    error_codes = list(dict.fromkeys(issue.code for issue in page.issues))
+    review_reasons = list(
+        dict.fromkeys(
+            issue.code for issue in page.issues if issue.severity in ("WARNING", "ERROR")
+        )
+    )
+    has_seal, seal_po_no, seal_date, seal_store, seal_sig = _extract_seal_fields(page.raw.seal)
+    extraction = page.raw_model_response or page.raw.model_dump(mode="json")
+
     return R1ToR2Handoff(
-        so_phieu=page.raw.so_phieu,
+        phieu_no=page.raw.so_phieu,
         po_numbers=list(page.po_numbers),
         delivery_note=page.delivery_note,
+        supplier=page.raw.supplier_name,
         store_code=page.raw.store_code or page.caption.store_code,
         store_name=page.raw.store_name,
         store_email=page.raw.store_email,
         delivery_date=page.raw.ngay_thuc_hien or page.caption.delivery_date,
-        supplier_name=page.raw.supplier_name,
+        caption_store_code=page.caption.store_code,
+        caption_date=page.caption.delivery_date,
+        has_seal=has_seal,
+        seal_po_no=seal_po_no,
+        seal_date=seal_date,
+        seal_store=seal_store,
+        seal_has_signature=seal_sig,
+        seal_status=page.seal_status,
+        status=page.status,
+        review_reasons=review_reasons,
+        extraction=extraction,
+        model=page.model,
+        image_path=page.source_file,
+        page_files=[page.source_file],
         total_pages=page.raw.total_pages or 1,
         received_pages=[page.raw.page_number or 1] if page.raw.so_phieu else [],
         missing_pages=[],
-        page_files=[page.source_file],
         zalo_message_ids=[page.zalo_message_id] if page.zalo_message_id else [],
-        line_items=items,
-        seal_status=page.seal_status,
-        status=page.status,
-        error_codes=error_codes,
-        issues=list(page.issues),
         revision=1,
+        lines=lines,
+        issues=list(page.issues),
     )
 
 
 class PhieuAggregator:
-    """Groups multi-page Phiếu Nhập Kho by Số Phiếu, handles retakes/re-sends, and verifies seals at document level."""
+    """Groups multi-page Phiếu Nhập Kho by Số Phiếu, persists state to SQLite, and emits R2 handoffs."""
 
-    def __init__(self) -> None:
+    def __init__(self, state_store: Optional[SQLiteStateStore] = None) -> None:
+        self._state_store = state_store
         self._buckets: dict[str, _PhieuBucket] = {}
+        if self._state_store is not None:
+            for phieu_no, (revision, pages) in self._state_store.load_all_pages().items():
+                self._buckets[phieu_no] = _PhieuBucket(pages=pages, revision=revision)
 
     def add_page(self, page: R1PageResult) -> R1ToR2Handoff:
-        """Add an extracted page and return the updated document-level R1ToR2Handoff."""
-        if page.status in (R1Status.IGNORED, R1Status.NEEDS_HUMAN_TRIAGE) or not page.raw.so_phieu:
+        """Add an extracted page, persist if configured, and return updated R1ToR2Handoff."""
+        if (
+            page.status == R1Status.REJECTED
+            or page.raw.document_type == DocumentType.OTHER_DOCUMENT
+            or not page.raw.so_phieu
+        ):
             return _single_item_handoff(page)
 
-        so_phieu = page.raw.so_phieu
+        phieu_no = page.raw.so_phieu
         page_num = page.raw.page_number or 1
-        bucket = self._buckets.get(so_phieu)
+        bucket = self._buckets.get(phieu_no)
+        persisted_change = False
 
         if bucket is None:
             bucket = _PhieuBucket()
             bucket.pages[page_num] = page
-            self._buckets[so_phieu] = bucket
+            self._buckets[phieu_no] = bucket
+            persisted_change = True
         elif page_num not in bucket.pages:
             bucket.pages[page_num] = page
-        else:
-            if _should_replace(bucket.pages[page_num], page):
-                bucket.pages[page_num] = page
-                bucket.revision += 1
+            persisted_change = True
+        elif _should_replace(bucket.pages[page_num], page):
+            bucket.pages[page_num] = page
+            bucket.revision += 1
+            persisted_change = True
 
-        return self.assemble(so_phieu)
+        if persisted_change and self._state_store is not None:
+            self._state_store.save_page(
+                phieu_no=phieu_no,
+                page_number=page_num,
+                revision=bucket.revision,
+                page=bucket.pages[page_num],
+            )
 
-    def get(self, so_phieu: str) -> Optional[R1ToR2Handoff]:
-        if so_phieu not in self._buckets:
+        return self.assemble(phieu_no)
+
+    def get(self, phieu_no: str) -> Optional[R1ToR2Handoff]:
+        if phieu_no not in self._buckets:
             return None
-        return self.assemble(so_phieu)
+        return self.assemble(phieu_no)
 
-    def assemble(self, so_phieu: str) -> R1ToR2Handoff:
-        bucket = self._buckets[so_phieu]
+    def assemble(self, phieu_no: str) -> R1ToR2Handoff:
+        bucket = self._buckets[phieu_no]
         ordered_page_nums = sorted(bucket.pages.keys())
         pages = [bucket.pages[n] for n in ordered_page_nums]
 
         total_pages = max(max((p.raw.total_pages or 1) for p in pages), max(ordered_page_nums))
         missing_pages = [n for n in range(1, total_pages + 1) if n not in bucket.pages]
 
-        # Merge line items strictly in page order
-        merged_items: list[R2LineItem] = []
+        merged_lines: list[R2LineItem] = []
         po_numbers: list[str] = []
         page_files: list[str] = []
         zalo_message_ids: list[str] = []
@@ -160,18 +209,17 @@ class PhieuAggregator:
                 if po not in po_numbers:
                     po_numbers.append(po)
             for item in p.line_items:
-                merged_items.append(
+                merged_lines.append(
                     R2LineItem(
                         stt=item.stt,
-                        sku=item.ma_hang,
-                        name=item.ten_hang,
-                        quantity=item.quantity,
-                        raw_quantity=item.raw_quantity,
-                        uom=item.uom,
+                        item_code=item.ma_hang,
+                        item_text=item.ten_hang,
+                        unit=item.uom,
+                        qty_raw=item.raw_quantity,
+                        qty_received=item.quantity,
                     )
                 )
             for issue in p.issues:
-                # Strip per-page MULTIPAGE_PENDING once all pages have arrived
                 if not missing_pages and issue.code == R1ErrorCode.MULTIPAGE_PENDING:
                     continue
                 collected_issues.append(issue)
@@ -182,47 +230,30 @@ class PhieuAggregator:
             doc_seal_status = SealStatus.VERIFIED
         elif missing_pages:
             doc_seal_status = SealStatus.PENDING_ALL_PAGES
+        elif SealStatus.NEEDS_REVIEW in page_seal_statuses:
+            doc_seal_status = SealStatus.NEEDS_REVIEW
+        elif SealStatus.INCOMPLETE_SEAL in page_seal_statuses:
+            doc_seal_status = SealStatus.INCOMPLETE_SEAL
         else:
-            # All pages are present, none VERIFIED -> pick worst explicit seal status
-            if SealStatus.NEEDS_REVIEW in page_seal_statuses:
-                doc_seal_status = SealStatus.NEEDS_REVIEW
-            elif SealStatus.INCOMPLETE_SEAL in page_seal_statuses:
-                doc_seal_status = SealStatus.INCOMPLETE_SEAL
-            else:
-                doc_seal_status = SealStatus.MISSING_SEAL
-                if not any(i.code == R1ErrorCode.SEAL_MISSING for i in collected_issues):
-                    collected_issues.append(
-                        ValidationIssue(
-                            code=R1ErrorCode.SEAL_MISSING,
-                            severity="ERROR",
-                            message=(
-                                f"All {total_pages} page(s) of Phiếu {so_phieu} received, "
-                                "but no FreshMart+ 'ĐÃ NHẬN HÀNG' seal was found on any page."
-                            ),
-                        )
+            doc_seal_status = SealStatus.MISSING_SEAL
+            if not any(i.code == R1ErrorCode.FLAG_NO_SEAL for i in collected_issues):
+                collected_issues.append(
+                    ValidationIssue(
+                        code=R1ErrorCode.FLAG_NO_SEAL,
+                        severity="ERROR",
+                        message=(
+                            f"All {total_pages} page(s) of Phiếu {phieu_no} received, "
+                            "but no FreshMart+ 'ĐÃ NHẬN HÀNG' seal was found on any page."
+                        ),
                     )
+                )
 
-        has_blocking_extraction_error = any(
-            i.code in _BLOCKING_EXTRACTION_CODES for i in collected_issues
+        best_seal_page = _pick_best_seal_page(pages)
+        has_seal, seal_po_no, seal_date, seal_store, seal_sig = _extract_seal_fields(
+            best_seal_page.raw.seal if best_seal_page else None
         )
 
-        if has_blocking_extraction_error or doc_seal_status == SealStatus.NEEDS_REVIEW:
-            doc_status = R1Status.HOLD_REVIEW
-        elif missing_pages:
-            doc_status = R1Status.PENDING_PAGES
-        elif doc_seal_status in (SealStatus.MISSING_SEAL, SealStatus.INCOMPLETE_SEAL):
-            doc_status = R1Status.FLAG_NO_SEAL
-        else:
-            doc_status = R1Status.READY_FOR_R2
-
-        # Pick best non-null header metadata across pages (usually page 1)
-        delivery_note = next((p.delivery_note for p in pages if p.delivery_note), None)
-        store_code = next((p.raw.store_code or p.caption.store_code for p in pages if p.raw.store_code or p.caption.store_code), None)
-        store_name = next((p.raw.store_name for p in pages if p.raw.store_name), None)
-        store_email = next((p.raw.store_email for p in pages if p.raw.store_email), None)
-        delivery_date = next((p.raw.ngay_thuc_hien or p.caption.delivery_date for p in pages if p.raw.ngay_thuc_hien or p.caption.delivery_date), None)
-        supplier_name = next((p.raw.supplier_name for p in pages if p.raw.supplier_name), None)
-
+        # Deduplicate issues
         dedup_issues: list[ValidationIssue] = []
         seen_issue_keys: set[tuple[R1ErrorCode, str]] = set()
         for issue in collected_issues:
@@ -231,26 +262,67 @@ class PhieuAggregator:
                 seen_issue_keys.add(key)
                 dedup_issues.append(issue)
 
-        error_codes = list(dict.fromkeys(issue.code for issue in dedup_issues))
+        review_reasons: list[R1ErrorCode] = []
+        for issue in dedup_issues:
+            is_review_worthy = issue.severity in ("WARNING", "ERROR") or (
+                missing_pages and issue.code == R1ErrorCode.MULTIPAGE_PENDING
+            )
+            if is_review_worthy and issue.code not in review_reasons:
+                review_reasons.append(issue.code)
+
+        if missing_pages or review_reasons or doc_seal_status != SealStatus.VERIFIED:
+            doc_status = R1Status.NEEDS_REVIEW
+        else:
+            doc_status = R1Status.EXTRACTED
+
+        # Pick header metadata across pages (usually page 1)
+        delivery_note = next((p.delivery_note for p in pages if p.delivery_note), None)
+        supplier = next((p.raw.supplier_name for p in pages if p.raw.supplier_name), None)
+        store_code = next((p.raw.store_code for p in pages if p.raw.store_code), None)
+        store_name = next((p.raw.store_name for p in pages if p.raw.store_name), None)
+        store_email = next((p.raw.store_email for p in pages if p.raw.store_email), None)
+        delivery_date = next((p.raw.ngay_thuc_hien for p in pages if p.raw.ngay_thuc_hien), None)
+        caption_store_code = next((p.caption.store_code for p in pages if p.caption.store_code), None)
+        caption_date = next((p.caption.delivery_date for p in pages if p.caption.delivery_date), None)
+
+        if total_pages == 1 and len(pages) == 1:
+            extraction: dict[str, Any] = pages[0].raw_model_response or pages[0].raw.model_dump(mode="json")
+        else:
+            extraction = {
+                "pages": {
+                    str(n): (bucket.pages[n].raw_model_response or bucket.pages[n].raw.model_dump(mode="json"))
+                    for n in ordered_page_nums
+                }
+            }
 
         return R1ToR2Handoff(
-            so_phieu=so_phieu,
+            phieu_no=phieu_no,
             po_numbers=po_numbers,
             delivery_note=delivery_note,
+            supplier=supplier,
             store_code=store_code,
             store_name=store_name,
             store_email=store_email,
             delivery_date=delivery_date,
-            supplier_name=supplier_name,
+            caption_store_code=caption_store_code,
+            caption_date=caption_date,
+            has_seal=has_seal,
+            seal_po_no=seal_po_no,
+            seal_date=seal_date,
+            seal_store=seal_store,
+            seal_has_signature=seal_sig,
+            seal_status=doc_seal_status,
+            status=doc_status,
+            review_reasons=review_reasons,
+            extraction=extraction,
+            model=pages[-1].model,
+            image_path=page_files[0] if page_files else None,
+            page_files=page_files,
             total_pages=total_pages,
             received_pages=ordered_page_nums,
             missing_pages=missing_pages,
-            page_files=page_files,
             zalo_message_ids=zalo_message_ids,
-            line_items=merged_items,
-            seal_status=doc_seal_status,
-            status=doc_status,
-            error_codes=error_codes,
-            issues=dedup_issues,
             revision=bucket.revision,
+            lines=merged_lines,
+            issues=dedup_issues,
         )

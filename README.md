@@ -1,24 +1,25 @@
 # OBS Accounting Automation — R1 Zalo Intake, VLM Extraction & Seal Check
 
-Module **Routine R1** for OceanBlue Seafood (OBS) → FreshMart+:
+Module **Routine R1** for OceanBlue Seafood (OBS) → FreshMart+, aligned 1:1 with the R2 `phieu` and `phieu_lines` schema:
 
 ```
-ZaloWebPoller (Playwright, persistent profile, QR expiry alert)
+ZaloWebPoller (Playwright, persistent profile, SQLite dedup, full-res download, resilient backoff)
    └─► group_zalo_messages (albums + detached captions ±120s same-sender)
-         └─► PhieuVLMExtractor (Gemini / OpenAI structured JSON + seal check)
-               └─► validate_and_triage (8,450 -> 8450, strict PO vs Delivery Note, OTHER_DOCUMENT -> human review)
-                     └─► PhieuAggregator (group multi-page by Số Phiếu, check seal at document level, handle retakes)
-                           └─► R1ToR2Handoff (canonical R2 contract & R1ErrorCode enums)
+         └─► PhieuVLMExtractor (Gemini / OpenAI with timeout, retry, & verbatim JSON capture)
+               └─► validate_and_triage (',' & '.' thousands parsing, seal date/store/PO, OBS supplier check)
+                     └─► PhieuAggregator + SQLiteStateStore (durable multi-page assembly & retakes)
+                           └─► R1ToR2Handoff (exact R2 `phieu` + `phieu_lines` contract)
 ```
 
-## Key Capabilities
-- **Zalo Web Poller (`zalo_poller.py`)**: Persistent Playwright session polling every 30 min during working hours (06:00–20:00 ICT) with QR-login expiry screenshot & alert hook.
-- **Zalo Intake Grouping (`zalo_intake.py`)**: Expands multi-photo albums and pairs detached text-only captions (`8412-10/12`) sent shortly before/after by the same sender.
-- **VLM Extraction & Validation (`extractor.py`, `validator.py`)**:
-  - Parses FreshMart+ thousands-comma quantities (`"8,450"` → `8450`, `"12,000"` → `12000`).
-  - Separates `po_numbers` (strictly `Số đơn hàng`) from `delivery_note` so R2 never waits on a non-existent PO.
-  - Routes `OTHER_DOCUMENT` (return slips, invoices) to `NEEDS_HUMAN_TRIAGE` instead of ignoring; ignores only `NON_DOCUMENT` chatter.
-- **Multi-Page Assembly & Retakes (`aggregator.py`)**: Groups pages by `Số Phiếu`, verifies the `"ĐÃ NHẬN HÀNG"` seal across the whole document (typically stamped on the last page), and replaces retaken or late re-sent photos cleanly with a `revision` counter.
+## R1 → R2 Contract Alignment (`phieu` / `phieu_lines`)
+- **`phieu` (`R1ToR2Handoff`)**: `phieu_no`, `po_numbers` (never Delivery Note), `delivery_note`, `supplier`, `store_code`, `delivery_date`, `caption_store_code`, `caption_date`, `has_seal`, `seal_po_no`, `seal_date`, `seal_has_signature`, `status` (`extracted` / `needs_review` / `confirmed` / `rejected`), `review_reasons` (`FLAG_NO_SEAL`, `STORE_MISMATCH`, `NO_PO_NUMBER`, `SEAL_PO_MISMATCH`, `SEAL_DATE_MISMATCH`, `SEAL_STORE_MISMATCH`, `SUPPLIER_NOT_OBS`, ...), `extraction` (raw model JSON), `model`, `image_path`.
+- **`phieu_lines` (`R2LineItem`)**: `item_code`, `item_text`, `unit`, `qty_raw`, `qty_received`.
+
+## Zalo Poller Notes
+- Message timestamps are parsed from Zalo DOM attributes / time labels (`parse_zalo_timestamp`), not wall-clock polling time.
+- Images are fetched via full-res URL / lightbox viewer (`_download_original_image`) rather than thumbnail screenshots.
+- Dedup state and multi-page buckets are persisted in SQLite (`SQLiteStateStore`).
+- **Important:** Zalo Web DOM selectors change periodically — run once with `headless=False` against your live Zalo session to verify selectors before unattended deployment.
 
 ## Quick Start
 

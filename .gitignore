@@ -17,6 +17,13 @@ build/
 .env.*
 !.env.example
 
+# Local SQLite state, Zalo session profile & downloads
+*.db
+*.sqlite
+*.sqlite3
+.zalo_profile/
+downloads/
+
 # Local test outputs & sample files
 *.log
 result.json

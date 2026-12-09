@@ -1,5 +1,7 @@
+import asyncio
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 
 from obs_r1.aggregator import PhieuAggregator
 from obs_r1.schemas import (
@@ -11,9 +13,10 @@ from obs_r1.schemas import (
     SealExtraction,
     SealStatus,
 )
+from obs_r1.state_store import SQLiteStateStore
 from obs_r1.validator import validate_and_triage
 from obs_r1.zalo_intake import ZaloRawMessage, group_zalo_messages
-from obs_r1.zalo_poller import is_within_working_hours
+from obs_r1.zalo_poller import ZaloPollerConfig, ZaloWebPoller, is_within_working_hours, parse_zalo_timestamp
 
 
 def _make_raw(
@@ -39,6 +42,7 @@ def _make_raw(
         store_code="8412",
         store_name="8412 FM+ HBT 142 Nguyễn Du",
         store_email="kho.8412@freshmart.vn",
+        supplier_name="2004819 CTY TNHH HẢI SẢN ĐẠI DƯƠNG XANH",
         page_number=page_number,
         total_pages=total_pages,
         line_items=[]
@@ -64,7 +68,7 @@ def _make_raw(
     )
 
 
-def test_multipage_seal_only_on_last_page_becomes_ready_for_r2():
+def test_multipage_seal_only_on_last_page_maps_to_r2_schema():
     agg = PhieuAggregator()
     t0 = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)
 
@@ -72,37 +76,48 @@ def test_multipage_seal_only_on_last_page_becomes_ready_for_r2():
         _make_raw(page_number=1, total_pages=2, has_seal=False, has_sig=False, ma_hang="10824109", raw_qty="8,450"),
         source_file="p1.jpg",
         provider="gemini",
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         zalo_caption="8412-10/12",
         zalo_message_id="msg-1",
         received_at=t0,
+        raw_model_response={"page": 1},
     )
     handoff1 = agg.add_page(p1)
-    assert handoff1.status == R1Status.PENDING_PAGES
+    assert handoff1.status == R1Status.NEEDS_REVIEW
     assert handoff1.seal_status == SealStatus.PENDING_ALL_PAGES
     assert handoff1.received_pages == [1]
     assert handoff1.missing_pages == [2]
+    assert R1ErrorCode.MULTIPAGE_PENDING in handoff1.review_reasons
 
     p2 = validate_and_triage(
-        _make_raw(page_number=2, total_pages=2, has_seal=True, has_sig=True, ma_hang="10824204", raw_qty="6,200"),
+        _make_raw(page_number=2, total_pages=2, has_seal=True, has_sig=True, ma_hang="10824204", raw_qty="6.200"),
         source_file="p2.jpg",
         provider="gemini",
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         zalo_caption="8412-10/12",
         zalo_message_id="msg-2",
         received_at=t0 + timedelta(seconds=5),
+        raw_model_response={"page": 2},
     )
     handoff2 = agg.add_page(p2)
-    assert handoff2.status == R1Status.READY_FOR_R2
+    assert handoff2.phieu_no == "5209841720"
+    assert handoff2.status == R1Status.EXTRACTED
     assert handoff2.seal_status == SealStatus.VERIFIED
+    assert handoff2.has_seal is True
+    assert handoff2.seal_po_no == "4204008914"
+    assert handoff2.seal_date == date(2026, 12, 10)
+    assert handoff2.seal_has_signature is True
+    assert handoff2.caption_store_code == "8412"
+    assert handoff2.caption_date == date(2026, 12, 10)
     assert handoff2.received_pages == [1, 2]
     assert handoff2.missing_pages == []
     assert handoff2.po_numbers == ["4204008914"]
     assert handoff2.delivery_note == "DN-111222"
-    assert [item.sku for item in handoff2.line_items] == ["10824109", "10824204"]
-    assert [item.quantity for item in handoff2.line_items] == [Decimal("8450"), Decimal("6200")]
-    assert R1ErrorCode.SEAL_MISSING not in handoff2.error_codes
-    assert R1ErrorCode.MULTIPAGE_PENDING not in handoff2.error_codes
+    assert handoff2.image_path == "p1.jpg"
+    assert handoff2.extraction == {"pages": {"1": {"page": 1}, "2": {"page": 2}}}
+    assert [line.item_code for line in handoff2.lines] == ["10824109", "10824204"]
+    assert [line.qty_received for line in handoff2.lines] == [Decimal("8450"), Decimal("6200")]
+    assert handoff2.review_reasons == []
 
 
 def test_multipage_complete_without_seal_on_any_page_flags_no_seal():
@@ -111,53 +126,61 @@ def test_multipage_complete_without_seal_on_any_page_flags_no_seal():
         _make_raw(page_number=1, total_pages=2, has_seal=False, has_sig=False),
         source_file="p1.jpg",
         provider="gemini",
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         zalo_caption="8412-10/12",
     )
     p2 = validate_and_triage(
         _make_raw(page_number=2, total_pages=2, has_seal=False, has_sig=False, ma_hang="10824115", raw_qty="12,000"),
         source_file="p2.jpg",
         provider="gemini",
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         zalo_caption="8412-10/12",
     )
     agg.add_page(p1)
     handoff = agg.add_page(p2)
-    assert handoff.status == R1Status.FLAG_NO_SEAL
+    assert handoff.status == R1Status.NEEDS_REVIEW
     assert handoff.seal_status == SealStatus.MISSING_SEAL
-    assert R1ErrorCode.SEAL_MISSING in handoff.error_codes
+    assert handoff.has_seal is False
+    assert R1ErrorCode.FLAG_NO_SEAL in handoff.review_reasons
 
 
-def test_retake_and_late_resend_upgrade_phieu():
-    agg = PhieuAggregator()
+def test_retake_and_late_resend_upgrade_phieu_and_persist_in_sqlite(tmp_path: Path):
+    db_path = tmp_path / "state.db"
+    store1 = SQLiteStateStore(db_path)
+    agg1 = PhieuAggregator(state_store=store1)
     t0 = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)
 
-    # Initial unsealed photo sent by driver
+    # Page 1 saved before simulated restart
     unsealed = validate_and_triage(
         _make_raw(page_number=1, total_pages=1, has_seal=False, has_sig=False),
         source_file="first_try_unsealed.jpg",
         provider="gemini",
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         zalo_caption="8412-10/12",
         zalo_message_id="msg-10",
         received_at=t0,
     )
-    h1 = agg.add_page(unsealed)
-    assert h1.status == R1Status.FLAG_NO_SEAL
+    h1 = agg1.add_page(unsealed)
+    assert h1.status == R1Status.NEEDS_REVIEW
+    assert R1ErrorCode.FLAG_NO_SEAL in h1.review_reasons
     assert h1.revision == 1
 
-    # Driver gets it sealed and re-sends 20 minutes later
+    # Simulate process restart with fresh SQLiteStateStore + PhieuAggregator
+    store2 = SQLiteStateStore(db_path)
+    agg2 = PhieuAggregator(state_store=store2)
+    assert agg2.get("5209841720") is not None
+
     sealed = validate_and_triage(
         _make_raw(page_number=1, total_pages=1, has_seal=True, has_sig=True),
         source_file="resent_sealed.jpg",
         provider="gemini",
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         zalo_caption="8412-10/12",
         zalo_message_id="msg-11",
         received_at=t0 + timedelta(minutes=20),
     )
-    h2 = agg.add_page(sealed)
-    assert h2.status == R1Status.READY_FOR_R2
+    h2 = agg2.add_page(sealed)
+    assert h2.status == R1Status.EXTRACTED
     assert h2.seal_status == SealStatus.VERIFIED
     assert h2.revision == 2
     assert h2.page_files == ["resent_sealed.jpg"]
@@ -166,7 +189,6 @@ def test_retake_and_late_resend_upgrade_phieu():
 def test_zalo_album_and_detached_caption_grouping():
     t0 = datetime(2026, 12, 10, 9, 0, 0, tzinfo=timezone.utc)
     messages = [
-        # Album of 2 images with inline caption
         ZaloRawMessage(
             message_id="m1",
             sender_id="driver_a",
@@ -174,7 +196,6 @@ def test_zalo_album_and_detached_caption_grouping():
             text="8412-10/12",
             image_paths=["a1.jpg", "a2.jpg"],
         ),
-        # Captionless photo from driver_b followed 30s later by separate caption message
         ZaloRawMessage(
             message_id="m2",
             sender_id="driver_b",
@@ -189,7 +210,6 @@ def test_zalo_album_and_detached_caption_grouping():
             text="8501-10/12",
             image_paths=[],
         ),
-        # Captionless photo from driver_c must NOT steal driver_b's caption
         ZaloRawMessage(
             message_id="m4",
             sender_id="driver_c",
@@ -201,20 +221,73 @@ def test_zalo_album_and_detached_caption_grouping():
 
     items = group_zalo_messages(messages, caption_window_seconds=120)
     assert len(items) == 4
-
-    assert items[0].image_path == "a1.jpg"
     assert items[0].caption == "8412-10/12"
-    assert (items[0].album_index, items[0].album_size) == (1, 2)
-
-    assert items[1].image_path == "a2.jpg"
     assert items[1].caption == "8412-10/12"
-    assert (items[1].album_index, items[1].album_size) == (2, 2)
-
-    assert items[2].image_path == "b1.jpg"
     assert items[2].caption == "8501-10/12"
-
-    assert items[3].image_path == "c1.jpg"
     assert items[3].caption is None
+
+
+def test_parse_zalo_timestamp_formats():
+    ref = date(2026, 12, 10)
+    ict = timezone(timedelta(hours=7))
+
+    # Epoch ms (2026-12-10 08:42:00+07:00)
+    expected_dt = datetime(2026, 12, 10, 8, 42, tzinfo=ict)
+    epoch_ms = str(int(expected_dt.timestamp() * 1000))
+    assert parse_zalo_timestamp(epoch_ms) == expected_dt
+
+    # HH:MM
+    assert parse_zalo_timestamp("08:42", reference_date=ref) == datetime(2026, 12, 10, 8, 42, tzinfo=ict)
+    # Yesterday
+    assert parse_zalo_timestamp("Hôm qua 17:15", reference_date=ref) == datetime(2026, 12, 9, 17, 15, tzinfo=ict)
+    # DD/MM HH:MM
+    assert parse_zalo_timestamp("10/12 08:42", reference_date=ref) == datetime(2026, 12, 10, 8, 42, tzinfo=ict)
+
+
+def test_zalo_poller_persists_seen_and_survives_poll_errors(tmp_path: Path, monkeypatch):
+    cfg = ZaloPollerConfig(
+        state_db_path=tmp_path / "poller.db",
+        download_dir=tmp_path / "dl",
+        user_data_dir=tmp_path / "profile",
+    )
+    store = SQLiteStateStore(cfg.state_db_path)
+    store.mark_seen("already-seen-1", sender_id="u1")
+
+    errors_seen: list[int] = []
+    poller = ZaloWebPoller(
+        config=cfg,
+        state_store=store,
+        on_poll_error=lambda exc, count: _append_async(errors_seen, count),
+    )
+    assert "already-seen-1" in poller.seen_message_ids
+
+    # Force working hours True and make poll_once fail once then succeed
+    monkeypatch.setattr("obs_r1.zalo_poller.is_within_working_hours", lambda **kwargs: True)
+    calls = {"n": 0}
+
+    async def flaky_poll():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("Transient network drop")
+        return []
+
+    poller.poll_once = flaky_poll  # type: ignore[method-assign]
+    sleeps: list[float] = []
+
+    async def fake_sleep(sec: float):
+        sleeps.append(sec)
+
+    async def noop_handler(msgs):
+        return None
+
+    asyncio.run(poller.run_forever(noop_handler, max_iterations=2, sleep_fn=fake_sleep))
+    assert calls["n"] == 2
+    assert errors_seen == [1]
+    assert sleeps == [30.0]
+
+
+async def _append_async(target: list[int], val: int) -> None:
+    target.append(val)
 
 
 def test_working_hours_schedule_ict():

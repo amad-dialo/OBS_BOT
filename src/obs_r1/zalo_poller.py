@@ -1,19 +1,38 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone, tzinfo
+import logging
+import re
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, Field
 
+from obs_r1.state_store import SQLiteStateStore
 from obs_r1.zalo_intake import ZaloRawMessage
+
+logger = logging.getLogger(__name__)
+
+_TIME_ONLY_RE = re.compile(r"^(?P<hour>\d{1,2}):(?P<minute>\d{2})$")
+_YESTERDAY_TIME_RE = re.compile(
+    r"^(?:hôm\s*qua|hom\s*qua|yesterday)\s*(?:lúc|at)?\s*(?P<hour>\d{1,2}):(?P<minute>\d{2})$",
+    re.IGNORECASE,
+)
+_DMY_TIME_RE = re.compile(
+    r"^(?P<day>\d{1,2})[/-](?P<month>\d{1,2})(?:[/-](?P<year>\d{2,4}))?\s*(?:lúc|at|,)?\s*(?P<hour>\d{1,2}):(?P<minute>\d{2})$",
+    re.IGNORECASE,
+)
+
+_THUMB_QUERY_KEYS = {"w", "h", "width", "height", "quality", "q", "resize", "thumb"}
 
 
 class ZaloPollerConfig(BaseModel):
     user_data_dir: Path = Field(default=Path(".zalo_profile"))
     download_dir: Path = Field(default=Path("downloads/zalo"))
+    state_db_path: Path = Field(default=Path("obs_r1_state.db"))
     group_name: str = Field(default="OBS Giao Hàng")
     zalo_url: str = Field(default="https://chat.zalo.me/")
     poll_interval_minutes: int = 30
@@ -21,6 +40,7 @@ class ZaloPollerConfig(BaseModel):
     work_end_hour: int = 20
     timezone: str = "Asia/Ho_Chi_Minh"
     headless: bool = True
+    max_error_backoff_seconds: int = 900
 
 
 def _get_tz(tz_name: str) -> tzinfo:
@@ -44,18 +64,102 @@ def is_within_working_hours(
     return work_start_hour <= current.hour < work_end_hour
 
 
+def parse_zalo_timestamp(
+    raw_time: Optional[str],
+    reference_date: Optional[date] = None,
+    timezone_name: str = "Asia/Ho_Chi_Minh",
+) -> Optional[datetime]:
+    """Parse Zalo Web message timestamps (epoch ms/s, ISO-8601, '08:42', 'Hôm qua 08:42', '10/12 08:42')."""
+    if not raw_time:
+        return None
+    text = raw_time.strip()
+    if not text:
+        return None
+
+    tz = _get_tz(timezone_name)
+    ref_day = reference_date or datetime.now(tz).date()
+
+    # 1. Epoch seconds or milliseconds (e.g., data-time="1765330920000")
+    if re.fullmatch(r"\d{10,13}", text):
+        num = int(text)
+        if len(text) == 13:
+            num_sec = num / 1000.0
+        else:
+            num_sec = float(num)
+        return datetime.fromtimestamp(num_sec, tz=timezone.utc).astimezone(tz)
+
+    # 2. ISO-8601 string
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=tz)
+        return dt.astimezone(tz)
+    except ValueError:
+        pass
+
+    # 3. "HH:MM" paired with day separator / today
+    m = _TIME_ONLY_RE.match(text)
+    if m:
+        return datetime(ref_day.year, ref_day.month, ref_day.day, int(m.group("hour")), int(m.group("minute")), tzinfo=tz)
+
+    # 4. "Hôm qua 08:42" / "Yesterday 08:42"
+    m = _YESTERDAY_TIME_RE.match(text)
+    if m:
+        yday = ref_day - timedelta(days=1)
+        return datetime(yday.year, yday.month, yday.day, int(m.group("hour")), int(m.group("minute")), tzinfo=tz)
+
+    # 5. "10/12 08:42" or "10/12/2026 08:42"
+    m = _DMY_TIME_RE.match(text)
+    if m:
+        day = int(m.group("day"))
+        month = int(m.group("month"))
+        year_str = m.group("year")
+        year = int(year_str) if year_str else ref_day.year
+        if year < 100:
+            year += 2000
+        try:
+            return datetime(year, month, day, int(m.group("hour")), int(m.group("minute")), tzinfo=tz)
+        except ValueError:
+            return None
+
+    return None
+
+
+def _strip_thumbnail_params(url: str) -> str:
+    parsed = urlparse(url)
+    if not parsed.query:
+        return url
+    filtered = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k.lower() not in _THUMB_QUERY_KEYS]
+    return urlunparse(parsed._replace(query=urlencode(filtered)))
+
+
+def _ext_from_content_type(content_type: Optional[str], fallback_url: str) -> str:
+    if content_type:
+        ct = content_type.split(";")[0].strip().lower()
+        if ct == "image/jpeg":
+            return ".jpg"
+        if ct == "image/png":
+            return ".png"
+        if ct == "image/webp":
+            return ".webp"
+    path_lower = urlparse(fallback_url).path.lower()
+    for ext in (".jpg", ".jpeg", ".png", ".webp"):
+        if path_lower.endswith(ext):
+            return ".jpg" if ext == ".jpeg" else ext
+    return ".jpg"
+
+
 QrExpiredCallback = Callable[[Path], Awaitable[None]]
+PollErrorCallback = Callable[[Exception, int], Awaitable[None]]
 
 
 class ZaloWebPoller:
-    """Playwright-based Zalo Web poller with persistent profile and QR-expiry detection.
+    """Playwright-based Zalo Web poller with persistent profile, SQLite dedup, full-res download, and resilient loop.
 
-    Install browser dependencies first:
-        pip install -e ".[zalo]"
-        playwright install chromium
+    NOTE: Zalo Web DOM selectors change periodically. Run once with `headless=False`
+    against your live Zalo Web session to verify login and group selectors.
     """
 
-    # Selectors for Zalo Web UI (isolated here so DOM updates only touch one spot)
     QR_LOGIN_SELECTORS = (
         "canvas[class*='qr']",
         "div.qrcode",
@@ -63,15 +167,27 @@ class ZaloWebPoller:
         "text=Log in with QR code",
     )
 
+    VIEWER_IMG_SELECTORS = (
+        "img.image-show__img",
+        "img[class*='viewer']",
+        "div.image-viewer img",
+    )
+
     def __init__(
         self,
         config: ZaloPollerConfig,
+        state_store: Optional[SQLiteStateStore] = None,
         on_qr_expired: Optional[QrExpiredCallback] = None,
+        on_poll_error: Optional[PollErrorCallback] = None,
         seen_message_ids: Optional[set[str]] = None,
     ) -> None:
         self.config = config
+        self.state_store = state_store if state_store is not None else SQLiteStateStore(config.state_db_path)
         self.on_qr_expired = on_qr_expired
-        self.seen_message_ids: set[str] = seen_message_ids if seen_message_ids is not None else set()
+        self.on_poll_error = on_poll_error
+        self.seen_message_ids: set[str] = (
+            set(seen_message_ids) if seen_message_ids is not None else self.state_store.load_seen_ids()
+        )
 
     async def check_qr_login_required(self, page) -> bool:
         """Detect if Zalo Web redirected to the QR code login screen."""
@@ -83,6 +199,51 @@ class ZaloWebPoller:
             except Exception:
                 continue
         return False
+
+    async def _download_original_image(self, page, context, img_locator, out_stem: Path) -> Optional[str]:
+        """Download full-resolution original image bytes instead of thumbnail screenshots."""
+        candidate_url: Optional[str] = None
+        for attr in ("data-original", "data-src", "src"):
+            val = await img_locator.get_attribute(attr)
+            if val and not val.startswith("data:image/svg"):
+                candidate_url = val
+                break
+
+        # Try clicking the chat thumbnail to open Zalo's full-res lightbox viewer
+        viewer_url: Optional[str] = None
+        try:
+            await img_locator.click(timeout=2000)
+            for selector in self.VIEWER_IMG_SELECTORS:
+                viewer_img = page.locator(selector).first
+                if await viewer_img.is_visible(timeout=1500):
+                    viewer_url = await viewer_img.get_attribute("src")
+                    break
+            await page.keyboard.press("Escape")
+        except Exception:
+            pass
+
+        fetch_url = viewer_url or (_strip_thumbnail_params(candidate_url) if candidate_url else None)
+        if fetch_url and fetch_url.startswith(("http://", "https://")):
+            try:
+                resp = await context.request.get(fetch_url, timeout=20000)
+                if resp.ok:
+                    body = await resp.body()
+                    if body:
+                        ext = _ext_from_content_type(resp.headers.get("content-type"), fetch_url)
+                        out_path = out_stem.with_suffix(ext)
+                        out_path.write_bytes(body)
+                        return str(out_path)
+            except Exception as exc:
+                logger.warning("Original image HTTP fetch failed for %s (%s); falling back to screenshot.", fetch_url, exc)
+
+        # Fallback to element screenshot only if original URL fetch failed
+        try:
+            fallback_path = out_stem.with_suffix(".png")
+            await img_locator.screenshot(path=str(fallback_path))
+            return str(fallback_path)
+        except Exception as exc:
+            logger.warning("Failed both original fetch and fallback screenshot for %s: %s", out_stem.name, exc)
+            return None
 
     async def poll_once(self) -> list[ZaloRawMessage]:
         """Open persistent browser context, check session, and fetch unseen messages from target group."""
@@ -113,16 +274,12 @@ class ZaloWebPoller:
                         await self.on_qr_expired(qr_path)
                     return []
 
-                return await self._scrape_group_messages(page)
+                return await self._scrape_group_messages(page, context)
             finally:
                 await context.close()
 
-    async def _scrape_group_messages(self, page) -> list[ZaloRawMessage]:
-        """Navigate to the OBS Zalo group and download unseen photos + text captions.
-
-        Selectors on Zalo Web change periodically; verify against your live DOM session
-        when running initial login setup (`headless=False`).
-        """
+    async def _scrape_group_messages(self, page, context) -> list[ZaloRawMessage]:
+        """Navigate to the OBS Zalo group, extract message timestamps, and download full-res photos."""
         search_box = page.locator("input#contact-search-input, input[placeholder*='Tìm kiếm']").first
         await search_box.click(timeout=10000)
         await search_box.fill(self.config.group_name)
@@ -135,14 +292,40 @@ class ZaloWebPoller:
         msg_nodes = await page.locator("div.chat-item, div[data-id]").all()
         collected: list[ZaloRawMessage] = []
         tz = _get_tz(self.config.timezone)
+        current_day_ref = datetime.now(tz).date()
 
         for node in msg_nodes:
             msg_id = await node.get_attribute("data-id")
-            if not msg_id or msg_id in self.seen_message_ids:
+            if not msg_id or msg_id in self.seen_message_ids or self.state_store.has_seen(msg_id):
                 continue
 
             sender_id = (await node.get_attribute("data-sender-id")) or "unknown"
-            text_content = (await node.inner_text()).strip() or None
+
+            # Extract real message send timestamp from DOM attribute or time label
+            raw_time = (await node.get_attribute("data-time")) or (await node.get_attribute("data-timestamp"))
+            if not raw_time:
+                try:
+                    time_el = node.locator("span.card-send-time__sendTime, span[class*='sendTime'], time").first
+                    if await time_el.count() > 0:
+                        raw_time = (await time_el.inner_text()).strip()
+                except Exception:
+                    raw_time = None
+
+            msg_ts = parse_zalo_timestamp(raw_time, reference_date=current_day_ref, timezone_name=self.config.timezone)
+            if msg_ts is None:
+                logger.warning("Could not parse Zalo timestamp (%r) for msg %s; falling back to now.", raw_time, msg_id)
+                msg_ts = datetime.now(tz)
+
+            # Extract text excluding send-time child noise if possible
+            text_content: Optional[str] = None
+            try:
+                text_el = node.locator("div.text, span.text, div[class*='message-text']").first
+                if await text_el.count() > 0:
+                    text_content = (await text_el.inner_text()).strip() or None
+                else:
+                    text_content = (await node.inner_text()).strip() or None
+            except Exception:
+                text_content = None
 
             img_locators = await node.locator("img").all()
             downloaded_paths: list[str] = []
@@ -150,20 +333,20 @@ class ZaloWebPoller:
                 src = await img.get_attribute("src")
                 if not src or src.startswith("data:image/svg"):
                     continue
-                out_file = self.config.download_dir / f"{msg_id}_img{idx}.png"
-                try:
-                    await img.screenshot(path=str(out_file))
-                    downloaded_paths.append(str(out_file))
-                except Exception:
-                    continue
+                out_stem = self.config.download_dir / f"{msg_id}_img{idx}"
+                saved_path = await self._download_original_image(page, context, img, out_stem)
+                if saved_path:
+                    downloaded_paths.append(saved_path)
 
             self.seen_message_ids.add(msg_id)
+            self.state_store.mark_seen(msg_id, sender_id=sender_id, sent_at=msg_ts)
+
             if text_content or downloaded_paths:
                 collected.append(
                     ZaloRawMessage(
                         message_id=msg_id,
                         sender_id=sender_id,
-                        timestamp=datetime.now(tz),
+                        timestamp=msg_ts,
                         text=text_content,
                         image_paths=downloaded_paths,
                     )
@@ -174,16 +357,48 @@ class ZaloWebPoller:
     async def run_forever(
         self,
         on_messages: Callable[[list[ZaloRawMessage]], Awaitable[None]],
+        *,
+        max_iterations: Optional[int] = None,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
-        """Poll Zalo Web every `poll_interval_minutes` during configured working hours."""
-        interval_seconds = self.config.poll_interval_minutes * 60
-        while True:
-            if is_within_working_hours(
-                work_start_hour=self.config.work_start_hour,
-                work_end_hour=self.config.work_end_hour,
-                timezone_name=self.config.timezone,
-            ):
-                messages = await self.poll_once()
-                if messages:
-                    await on_messages(messages)
-            await asyncio.sleep(interval_seconds)
+        """Resilient polling loop: logs & backs off on errors instead of crashing."""
+        base_interval = self.config.poll_interval_minutes * 60
+        consecutive_errors = 0
+        iterations = 0
+
+        while max_iterations is None or iterations < max_iterations:
+            iterations += 1
+            delay_seconds = float(base_interval)
+
+            try:
+                if is_within_working_hours(
+                    work_start_hour=self.config.work_start_hour,
+                    work_end_hour=self.config.work_end_hour,
+                    timezone_name=self.config.timezone,
+                ):
+                    messages = await self.poll_once()
+                    if messages:
+                        await on_messages(messages)
+                consecutive_errors = 0
+            except Exception as exc:
+                consecutive_errors += 1
+                delay_seconds = float(
+                    min(
+                        self.config.max_error_backoff_seconds,
+                        30 * (2 ** (consecutive_errors - 1)),
+                    )
+                )
+                logger.exception(
+                    "Zalo poll cycle failed (consecutive_errors=%d); retrying in %.0fs",
+                    consecutive_errors,
+                    delay_seconds,
+                )
+                if self.on_poll_error is not None:
+                    try:
+                        await self.on_poll_error(exc, consecutive_errors)
+                    except Exception:
+                        logger.exception("on_poll_error callback itself raised an exception.")
+
+            if max_iterations is not None and iterations >= max_iterations:
+                break
+            await sleep_fn(delay_seconds)

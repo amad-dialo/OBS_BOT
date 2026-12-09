@@ -56,8 +56,8 @@ def main() -> int:
 
         handoff = aggregator.add_page(page_result)
         handoff_dict = handoff.model_dump(mode="json")
-        if handoff.so_phieu:
-            handoffs_by_key[handoff.so_phieu] = handoff_dict
+        if handoff.phieu_no:
+            handoffs_by_key[handoff.phieu_no] = handoff_dict
         else:
             standalone_handoffs.append(handoff_dict)
 
@@ -75,13 +75,18 @@ def main() -> int:
                 print(f"    [{issue.severity}] {issue.code.value}: {issue.message}")
 
     all_handoffs = list(handoffs_by_key.values()) + standalone_handoffs
-    print("\n=== Assembled R1 -> R2 Handoffs ===")
+    print("\n=== Assembled R1 -> R2 Handoffs (phieu / phieu_lines) ===")
     for h in all_handoffs:
         print(
-            f"  Số Phiếu={h['so_phieu']} | Status={h['status']} | Seal={h['seal_status']} | "
-            f"Pages={h['received_pages']}/{h['total_pages']} (missing={h['missing_pages']}) | "
-            f"POs={h['po_numbers']} | Items={len(h['line_items'])}"
+            f"  phieu_no={h['phieu_no']} | status={h['status']} | has_seal={h['has_seal']} "
+            f"(seal_po_no={h['seal_po_no']}, seal_date={h['seal_date']}, sig={h['seal_has_signature']}) | "
+            f"po_numbers={h['po_numbers']} | review_reasons={h['review_reasons']} | lines={len(h['lines'])}"
         )
+        for line in h["lines"]:
+            print(
+                f"    - item_code={line['item_code']} | {line['item_text']} | "
+                f"qty_received={line['qty_received']} {line['unit']} (qty_raw={line['qty_raw']!r})"
+            )
 
     if args.out:
         payload = {"pages": page_results, "handoffs": all_handoffs}
