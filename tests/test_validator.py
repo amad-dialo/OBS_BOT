@@ -5,9 +5,10 @@ from obs_r1.schemas import (
     DocumentType,
     LineItemRaw,
     PhieuExtractionRaw,
+    R1ErrorCode,
+    R1Status,
     SealExtraction,
     SealStatus,
-    TriageAction,
 )
 from obs_r1.validator import parse_vn_quantity, parse_zalo_caption, validate_and_triage
 
@@ -78,10 +79,15 @@ def test_parse_zalo_caption_variants():
     assert c3.parse_success is False
 
 
-def test_parse_vn_quantity():
-    assert parse_vn_quantity("8,450") == Decimal("8.450")
-    assert parse_vn_quantity("12,000") == Decimal("12.000")
-    assert parse_vn_quantity("1.250,500") == Decimal("1250.500")
+def test_parse_vn_quantity_thousands_and_decimals():
+    # FreshMart+ uses ',' as thousands separator: 8,450 -> 8450
+    assert parse_vn_quantity("8,450") == Decimal("8450")
+    assert parse_vn_quantity("12,000") == Decimal("12000")
+    assert parse_vn_quantity("6,200") == Decimal("6200")
+    assert parse_vn_quantity("1,250,000") == Decimal("1250000")
+    assert parse_vn_quantity("1,250.50") == Decimal("1250.50")
+    assert parse_vn_quantity("1.250,50") == Decimal("1250.50")
+    assert parse_vn_quantity("8,5") == Decimal("8.5")
     assert parse_vn_quantity("6.2") == Decimal("6.2")
     assert parse_vn_quantity("abc") is None
 
@@ -94,16 +100,27 @@ def test_happy_path_sample_phieu():
         model="gemini-2.5-flash",
         zalo_caption="8412-10/12",
     )
-    assert result.triage_action == TriageAction.ACCEPT
+    assert result.status == R1Status.READY_FOR_R2
     assert result.seal_status == SealStatus.VERIFIED
     assert result.dedup_key == "5209841720:p1"
     assert result.po_numbers == ["4204008914"]
+    assert result.delivery_note == "0000004204008914"
     assert [i.quantity for i in result.line_items] == [
-        Decimal("8.450"),
-        Decimal("12.000"),
-        Decimal("6.200"),
+        Decimal("8450"),
+        Decimal("12000"),
+        Decimal("6200"),
     ]
     assert result.issues == []
+
+
+def test_delivery_note_different_from_po_is_never_merged_into_po_numbers():
+    raw = _sample_valid_raw()
+    raw.so_don_hang = "4204008914"
+    raw.delivery_note = "DN-99887766"
+    result = validate_and_triage(raw, "dn_diff.pdf", "gemini", "gemini-2.5-flash", "8412-10/12")
+    assert result.po_numbers == ["4204008914"]
+    assert result.delivery_note == "DN-99887766"
+    assert "99887766" not in result.po_numbers
 
 
 def test_missing_seal_flags_obs():
@@ -116,7 +133,7 @@ def test_missing_seal_flags_obs():
     )
     result = validate_and_triage(raw, "no_seal.jpg", "gemini", "gemini-2.5-flash", "8412-10/12")
     assert result.seal_status == SealStatus.MISSING_SEAL
-    assert result.triage_action == TriageAction.FLAG_NO_SEAL
+    assert result.status == R1Status.FLAG_NO_SEAL
 
 
 def test_stamp_without_signature_flags_obs():
@@ -125,7 +142,7 @@ def test_stamp_without_signature_flags_obs():
     raw.seal.has_handwritten_signature = False
     result = validate_and_triage(raw, "no_sig.jpg", "gemini", "gemini-2.5-flash", "8412-10/12")
     assert result.seal_status == SealStatus.INCOMPLETE_SEAL
-    assert result.triage_action == TriageAction.FLAG_NO_SEAL
+    assert result.status == R1Status.FLAG_NO_SEAL
 
 
 def test_non_document_chatter_is_ignored():
@@ -135,7 +152,20 @@ def test_non_document_chatter_is_ignored():
         overall_confidence=0.99,
     )
     result = validate_and_triage(raw, "truck_photo.jpg", "gemini", "gemini-2.5-flash")
-    assert result.triage_action == TriageAction.IGNORE
+    assert result.status == R1Status.IGNORED
+    assert result.issues[0].code == R1ErrorCode.NON_PHIEU_IGNORED
+
+
+def test_other_document_routes_to_human_triage():
+    raw = PhieuExtractionRaw(
+        document_type=DocumentType.OTHER_DOCUMENT,
+        is_blurry_or_cropped=False,
+        overall_confidence=0.95,
+        notes="Phiếu trả hàng / hoá đơn VAT",
+    )
+    result = validate_and_triage(raw, "return_slip.jpg", "gemini", "gemini-2.5-flash")
+    assert result.status == R1Status.NEEDS_HUMAN_TRIAGE
+    assert result.issues[0].code == R1ErrorCode.OTHER_DOCUMENT_FOR_REVIEW
 
 
 def test_missing_caption_still_accepts_valid_phieu():
@@ -146,14 +176,21 @@ def test_missing_caption_still_accepts_valid_phieu():
         model="gemini-2.5-flash",
         zalo_caption=None,
     )
-    assert result.triage_action == TriageAction.ACCEPT
-    assert any(i.code == "CAPTION_MISSING_OR_UNPARSED" for i in result.issues)
+    assert result.status == R1Status.READY_FOR_R2
+    assert any(i.code == R1ErrorCode.CAPTION_MISSING_OR_UNPARSED for i in result.issues)
 
 
-def test_multipage_phieu_emits_info_and_distinct_dedup_key():
+def test_multipage_page1_without_seal_defers_to_pending_pages():
     raw = _sample_valid_raw()
-    raw.page_number = 2
+    raw.page_number = 1
     raw.total_pages = 2
-    result = validate_and_triage(raw, "page2.jpg", "gemini", "gemini-2.5-flash", "8412-10/12")
-    assert result.dedup_key == "5209841720:p2"
-    assert any(i.code == "MULTIPAGE_PHIEU" for i in result.issues)
+    raw.seal = SealExtraction(
+        has_seal=False,
+        stamp_text_matched=False,
+        has_handwritten_signature=False,
+        seal_confidence=0.95,
+    )
+    result = validate_and_triage(raw, "page1.jpg", "gemini", "gemini-2.5-flash", "8412-10/12")
+    assert result.seal_status == SealStatus.PENDING_ALL_PAGES
+    assert result.status == R1Status.PENDING_PAGES
+    assert any(i.code == R1ErrorCode.MULTIPAGE_PENDING for i in result.issues)

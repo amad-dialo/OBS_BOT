@@ -3,13 +3,14 @@ from __future__ import annotations
 import base64
 import mimetypes
 import os
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
 from dotenv import load_dotenv
 
 from obs_r1.prompts import SYSTEM_PROMPT, build_user_prompt
-from obs_r1.schemas import PhieuExtractionRaw, R1ExtractionResult
+from obs_r1.schemas import PhieuExtractionRaw, R1PageResult
 from obs_r1.validator import validate_and_triage
 
 load_dotenv()
@@ -78,7 +79,13 @@ class PhieuVLMExtractor:
             return self._call_gemini(file_bytes, mime_type, zalo_caption)
         return self._call_openai(file_bytes, mime_type, zalo_caption)
 
-    def process(self, file_path: str | Path, zalo_caption: str | None = None) -> R1ExtractionResult:
+    def process(
+        self,
+        file_path: str | Path,
+        zalo_caption: str | None = None,
+        zalo_message_id: str | None = None,
+        received_at: datetime | None = None,
+    ) -> R1PageResult:
         """Run VLM extraction followed by deterministic validation, normalization, and triage."""
         raw = self.extract_raw(file_path, zalo_caption=zalo_caption)
         return validate_and_triage(
@@ -87,6 +94,8 @@ class PhieuVLMExtractor:
             provider=self.provider,
             model=self.model,
             zalo_caption=zalo_caption,
+            zalo_message_id=zalo_message_id,
+            received_at=received_at,
             extraction_confidence_threshold=self.extraction_confidence_threshold,
             seal_confidence_threshold=self.seal_confidence_threshold,
         )

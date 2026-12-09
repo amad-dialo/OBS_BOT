@@ -1,4 +1,4 @@
-"""CLI runner to test R1 VLM extraction & seal check on sample Phiếu Nhập Kho photos/PDFs.
+"""CLI runner to test R1 VLM extraction, multi-page aggregation, & seal check on sample photos/PDFs.
 
 Usage:
     python scripts/test_extract.py path/to/phieu.pdf --caption "8412-10/12"
@@ -15,6 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from obs_r1.aggregator import PhieuAggregator
 from obs_r1.extractor import PhieuVLMExtractor
 
 SUPPORTED_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".pdf"}
@@ -38,32 +39,53 @@ def main() -> int:
     args = parser.parse_args()
 
     extractor = PhieuVLMExtractor(provider=args.provider, model=args.model)
+    aggregator = PhieuAggregator()
     files = collect_files(args.target)
     if not files:
         print(f"No supported files found in {args.target}", file=sys.stderr)
         return 1
 
-    results = []
-    for file_path in files:
-        print(f"\n=== Processing: {file_path.name} ({extractor.provider}/{extractor.model}) ===")
-        result = extractor.process(file_path, zalo_caption=args.caption)
-        results.append(result.model_dump(mode="json"))
+    page_results = []
+    handoffs_by_key: dict[str, dict] = {}
+    standalone_handoffs: list[dict] = []
 
-        print(f"  Document Type : {result.raw.document_type.value}")
-        print(f"  Triage Action : {result.triage_action.value}")
-        print(f"  Seal Status   : {result.seal_status.value}")
-        print(f"  Dedup Key     : {result.dedup_key}")
-        print(f"  PO Numbers    : {result.po_numbers}")
-        print(f"  Line Items    : {len(result.line_items)}")
-        for item in result.line_items:
+    for file_path in files:
+        print(f"\n=== Processing Page: {file_path.name} ({extractor.provider}/{extractor.model}) ===")
+        page_result = extractor.process(file_path, zalo_caption=args.caption)
+        page_results.append(page_result.model_dump(mode="json"))
+
+        handoff = aggregator.add_page(page_result)
+        handoff_dict = handoff.model_dump(mode="json")
+        if handoff.so_phieu:
+            handoffs_by_key[handoff.so_phieu] = handoff_dict
+        else:
+            standalone_handoffs.append(handoff_dict)
+
+        print(f"  Document Type : {page_result.raw.document_type.value}")
+        print(f"  Page Status   : {page_result.status.value}")
+        print(f"  Seal Status   : {page_result.seal_status.value}")
+        print(f"  Dedup Key     : {page_result.dedup_key}")
+        print(f"  PO Numbers    : {page_result.po_numbers} (Delivery Note: {page_result.delivery_note})")
+        print(f"  Line Items    : {len(page_result.line_items)}")
+        for item in page_result.line_items:
             print(f"    - [{item.ma_hang}] {item.ten_hang}: {item.quantity} {item.uom} (raw: {item.raw_quantity!r})")
-        if result.issues:
-            print("  Issues:")
-            for issue in result.issues:
-                print(f"    [{issue.severity}] {issue.code}: {issue.message}")
+        if page_result.issues:
+            print("  Page Issues:")
+            for issue in page_result.issues:
+                print(f"    [{issue.severity}] {issue.code.value}: {issue.message}")
+
+    all_handoffs = list(handoffs_by_key.values()) + standalone_handoffs
+    print("\n=== Assembled R1 -> R2 Handoffs ===")
+    for h in all_handoffs:
+        print(
+            f"  Số Phiếu={h['so_phieu']} | Status={h['status']} | Seal={h['seal_status']} | "
+            f"Pages={h['received_pages']}/{h['total_pages']} (missing={h['missing_pages']}) | "
+            f"POs={h['po_numbers']} | Items={len(h['line_items'])}"
+        )
 
     if args.out:
-        args.out.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+        payload = {"pages": page_results, "handoffs": all_handoffs}
+        args.out.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"\nSaved full JSON results to {args.out}")
 
     return 0
