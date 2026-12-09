@@ -1,0 +1,4 @@
+data/
+mock/data/
+__pycache__/
+.venv/

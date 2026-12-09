@@ -26,16 +26,33 @@ git clone https://github.com/amad-dialo/OBS_BOT ..\OBS_BOT
 $env:DATABASE_URL="postgresql://obs:obs@localhost:5432/obs" ; python run_demo.py --ui
 ```
 
+## Tạo đơn test bằng tay
+Khi `python run_demo.py --ui` đang chạy, mở http://127.0.0.1:5001/mock/new (hoặc bấm "＋ Tạo đơn test" trên dashboard).
+Chọn cửa hàng, nhập số lượng / đơn giá cho PO, AMIS và phiếu (cố ý cho lệch để thử), chọn có dấu hay không, cách gửi
+caption, ảnh mờ, số trang. Bấm Tạo: form vẽ ảnh phiếu và thả vào inbox. Rồi trên dashboard bấm ▶ R1 → ▶ Đọc AMIS + portal → ▶ R2.
+
+## Ảnh phiếu vào bằng THƯ MỤC (không giả lập Zalo)
+Bot không mở Zalo. Ảnh phiếu nằm trong thư mục **inbox** (mặc định `mock/data/inbox/`, đổi bằng biến `INBOX`).
+Mỗi lần tài xế "gửi" = 1 file `.json` + các ảnh nó nhắc tới, cùng thư mục:
+```json
+{"id": "m001", "sender_id": "u1", "sender_name": "Tài xế Hùng", "ts": "2026-12-10T08:00:00",
+ "text": "8412-10/12", "images": ["S1_0_p1.png"]}
+```
+- `images` nhiều ảnh = album (cả album dùng chung caption). `images` rỗng + `text` = caption gửi riêng (ghép trong ±2 phút, cùng người gửi).
+- Muốn thử ảnh của mình: chép ảnh vào inbox, viết 1 file .json như trên, đặt `EXTRACTOR=r1` (gọi LLM thật của repo R1).
+- Chạy lại R1 bao nhiêu lần cũng được: ảnh đã đọc (theo id tin hoặc hash ảnh) bị bỏ qua.
+- Playwright vẫn dùng cho AMIS (đọc đơn, sửa số lượng, xuất hoá đơn) và portal FreshMart+ (đọc PO).
+
 ## Dashboard (`dashboard/app.py`, cổng 5050)
 - **Chờ duyệt**: từng PO với bảng so AMIS / PO / phiếu, nút Duyệt / Từ chối / Duyệt cả PO.
 - **HOLD**: lý do + dòng lệch tô đỏ; "Sửa AMIS theo phiếu" (khi chỉ AMIS sai) hoặc "Đã xử lý ngoài hệ thống".
 - **Phiếu** (có ảnh), **PO** (trạng thái + hoá đơn), **Hoá đơn & công nợ** (hạn trả), **Email**, **Nhật ký**.
-- Nút ▶ trên thanh: R1 đọc Zalo, đọc AMIS + portal, R2, Executor. Dashboard chỉ đổi trạng thái duyệt; executor mới bấm AMIS / gửi mail.
+- Nút ▶ trên thanh: R1 đọc ảnh phiếu (inbox), đọc AMIS + portal, R2, Executor. Dashboard chỉ đổi trạng thái duyệt; executor mới bấm AMIS / gửi mail.
 
 ## Luồng
 ```
-mock/generate.py  -> AMIS / portal / Zalo giả (SQLite) + 12 ảnh phiếu vẽ bằng Pillow (10 tình huống)
-bot/r1_pipeline   -> Zalo Web (poller của repo R1) -> gom album/caption -> đọc phiếu -> gom trang -> bảng phieu
+mock/generate.py  -> AMIS / portal giả (SQLite) + 12 ảnh phiếu vẽ bằng Pillow vào mock/data/inbox (10 tình huống)
+bot/r1_pipeline   -> đọc inbox -> gom album/caption (code repo R1) -> đọc phiếu -> gom trang -> bảng phieu
 bot/scrape_*      -> Playwright đọc PO portal + đơn AMIS -> Postgres
 r2/run_r2.py      -> đối chiếu 3 nguồn -> MATCH / HOLD -> bảng approvals (chờ duyệt)
 bot/approve       -> Minh duyệt bằng lệnh (list / ok / no / ok-all / fix)
@@ -60,11 +77,11 @@ Bài học chính: **chạy lại bao nhiêu lần cũng không xuất HĐ / g�
 
 ## 1. Kiến trúc (1 câu)
 Bot là **các script chạy theo lịch**, mỗi script = 1 routine (R1–R5). Script dùng **Playwright** để đọc web
-(Zalo Web, AMIS, portal FreshMart+), ghi hết vào **Postgres**, rồi **code thường + SQL** đối chiếu.
+(AMIS, portal FreshMart+), đọc ảnh phiếu từ thư mục inbox, ghi hết vào **Postgres**, rồi **code thường + SQL** đối chiếu.
 LLM chỉ dùng ở 2 chỗ: đọc ảnh phiếu (R1) và so khớp mờ tên hàng / tên người chuyển khoản.
 
 ```
-Zalo Web ─┐                    ┌─> R2 three-way match ─> approvals (chờ duyệt) ─> AMIS xuất HĐ / gửi email
+Inbox ảnh ┐                    ┌─> R2 three-way match ─> approvals (chờ duyệt) ─> AMIS xuất HĐ / gửi email
 AMIS web ─┼─ Playwright ─> Postgres ─┼─> R3 bảng kê, R4 công nợ, R5 sao kê
 Portal ───┘     (+ LLM đọc ảnh) └─> Dashboard obscongno.gorevdev.com (đọc cùng DB)
 ```
@@ -79,7 +96,7 @@ Vì sao **không** làm multi-agent / agent tự quyết?
 |---|---|---|
 | 1 | Schema Postgres (`db/schema.sql`) | ✅ xong, đã chạy thử trên Postgres 16 |
 | 2 | R1a: đọc ảnh phiếu (`r1/extract_phieu.py`) | **ảnh phiếu thật** để test |
-| 3 | R1b: Playwright lấy ảnh + caption từ Zalo Web, lưu `zalo_messages` | máy chạy bot + quét QR |
+| 3 | R1b: đọc ảnh + caption từ thư mục inbox, lưu `zalo_messages` (tên bảng giữ nguyên) | ✅ (bỏ Zalo Web từ v0.8) |
 | 4 | Scraper AMIS (đơn hàng) + portal (PO) | tài khoản AMIS, portal |
 | 5 | R2 đối chiếu + màn hình duyệt trên dashboard | luật sai lệch từ kế toán |
 | 6 | R4 công nợ → R5 sao kê → R3 bảng kê | quy tắc hạn nợ, file sao kê mẫu, email bảng kê mẫu |

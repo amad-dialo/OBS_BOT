@@ -36,7 +36,7 @@ def sh(*args):
 
 def main():
     from bot.db import connect
-    step("0. Reset: tạo lại schema Postgres + sinh dữ liệu giả + xoá dữ liệu bot cũ")
+    step("0. Reset: tạo lại schema Postgres + sinh dữ liệu giả (DB AMIS/portal + ảnh phiếu vào inbox) + xoá dữ liệu bot cũ")
     with connect() as conn, conn.cursor() as cur:
         cur.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
         cur.execute((ROOT / "db/schema.sql").read_text(encoding="utf-8"))
@@ -44,7 +44,7 @@ def main():
     sh("mock/generate.py")
     sh("-m", "bot.masterdata")
 
-    step("1. Bật web giả lập (Zalo / AMIS / portal) ở http://127.0.0.1:5001")
+    step("1. Bật web giả lập (AMIS / portal FreshMart+) ở http://127.0.0.1:5001")
     srv = subprocess.Popen([sys.executable, "mock/app.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         for _ in range(50):
@@ -53,10 +53,7 @@ def main():
             except Exception:
                 time.sleep(0.2)
 
-        step("2. R1 lần 1: phiên Zalo chưa đăng nhập -> bot chụp màn hình QR, email báo kế toán")
-        sh("-m", "bot.r1_pipeline")
-        step("3. Kế toán quét QR (giả lập) rồi R1 chạy lại: đọc 12 tin, gom album/caption, đọc phiếu, gom trang")
-        sh("-m", "bot.zalo_login")
+        step("2-3. R1: đọc thư mục inbox (ảnh phiếu + .json mỗi tin) -> gom album/caption -> đọc phiếu -> gom trang")
         sh("-m", "bot.r1_pipeline")
 
         step("4. Đọc PO trên portal + đơn hàng AMIS (Playwright) -> Postgres")

@@ -1,6 +1,6 @@
 -- OBS accounting bot — Postgres schema (v0.1, 2026-12-09)
 -- Nguyên tắc:
---   * Postgres là "nguồn sự thật" duy nhất; bot chỉ đọc web (AMIS/portal/Zalo) rồi ghi vào đây.
+--   * Postgres là "nguồn sự thật" duy nhất; bot chỉ đọc web (AMIS/portal) + thư mục ảnh rồi ghi vào đây.
 --   * Mọi dữ liệu thô lấy về đều giữ ở cột raw JSONB để soi lại khi có tranh chấp.
 --   * Idempotency: các khóa UNIQUE (zalo_msg_id, image_sha256, idempotency_key...) chặn xử lý / gửi 2 lần.
 --   * Việc "không thể rút lại" (xuất hoá đơn, gửi email, sửa AMIS) phải đi qua bảng approvals.
@@ -95,7 +95,7 @@ CREATE TABLE portal_po_lines (
     unit_price  NUMERIC(14,2)
 );
 
--- Nguồn 3: phiếu nhập kho (R1 đọc từ ảnh Zalo)
+-- Nguồn 3: phiếu nhập kho (R1 đọc ảnh từ thư mục inbox; tên bảng zalo_messages giữ từ bản cũ)
 CREATE TABLE zalo_messages (
     id              SERIAL PRIMARY KEY,
     zalo_msg_id     TEXT UNIQUE,                    -- id tin nhắn nếu lấy được từ Zalo Web

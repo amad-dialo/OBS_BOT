@@ -8,7 +8,7 @@ Trang:
   /invoices    Hoá đơn & công nợ (hạn thanh toán theo luật từng khách)
   /emails      Hộp thư đã gửi
   /audit       Nhật ký: ai làm gì, lúc nào
-Nút "Chạy bot" ở thanh trên: R1 (Zalo), đọc AMIS/portal, R2, executor — chạy đúng các script dòng lệnh.
+Nút "Chạy bot" ở thanh trên: R1 (đọc ảnh phiếu trong inbox), đọc AMIS/portal, R2, executor — chạy đúng các script dòng lệnh.
 
 Dashboard KHÔNG tự làm việc không rút lại được: nó chỉ đổi trạng thái approvals; executor mới bấm AMIS / gửi mail.
 """
@@ -33,7 +33,7 @@ app.secret_key = os.environ.get("DASHBOARD_SECRET", "dev-only")
 WHO = os.environ.get("DASHBOARD_USER", "minh")
 
 JOBS = {  # nút trên thanh -> lệnh chạy
-    "r1": ("R1 · đọc Zalo", ["-m", "bot.r1_pipeline"]),
+    "r1": ("R1 · đọc ảnh phiếu", ["-m", "bot.r1_pipeline"]),
     "scrape": ("Đọc AMIS + portal", None),
     "r2": ("R2 · đối chiếu", ["r2/run_r2.py"]),
     "exec": ("Executor · chạy việc đã duyệt", ["-m", "bot.executor"]),
@@ -61,6 +61,7 @@ th{color:#555;font-weight:600}.num{text-align:right;font-variant-numeric:tabular
 </style></head><body>
 <header><b>OBS bot</b>
 {% for href,label in nav %}<a href="{{href}}" class="{{'on' if href==request.path}}">{{label}}</a>{% endfor %}
+<a href="{{mock}}/mock/new" target="_blank" id="new-order">＋ Tạo đơn test</a>
 <form class="jobs" method="post" action="/run">{% for k,(label,_) in jobs.items() %}
 <button name="job" value="{{k}}" id="run-{{k}}">▶ {{label}}</button>{% endfor %}</form></header>
 <main>{% for m in get_flashed_messages() %}<div class="card flash">{{m}}</div>{% endfor %}{{body|safe}}</main></body></html>"""
@@ -71,7 +72,8 @@ NAV = [("/", "Chờ duyệt"), ("/holds", "HOLD"), ("/phieu", "Phiếu"), ("/po"
 
 def render(title, body_tpl, **ctx):
     body = render_template_string(body_tpl, **ctx, KIND_VI=KIND_VI, money=lambda x: f"{float(x or 0):,.0f}")
-    return render_template_string(LAYOUT, title=title, body=body, nav=NAV, jobs=JOBS)
+    return render_template_string(LAYOUT, title=title, body=body, nav=NAV, jobs=JOBS,
+                                  mock=os.environ.get("MOCK_BASE", "http://127.0.0.1:5001"))
 
 
 def q(sql, args=()):
