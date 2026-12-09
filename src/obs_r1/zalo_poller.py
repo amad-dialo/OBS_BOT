@@ -325,7 +325,7 @@ class ZaloWebPoller:
             await page.wait_for_function(
                 """() => location.hostname.includes('id.zalo.me') ||
                          !!document.querySelector("input#contact-search-input, input[placeholder*='Tìm kiếm'], input[placeholder*='Search']")""",
-                timeout=25000,
+                timeout=45000,
             )
         except Exception:
             await page.wait_for_timeout(3000)
