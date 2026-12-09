@@ -6,7 +6,7 @@ import re
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, Field
@@ -188,6 +188,7 @@ class ZaloWebPoller:
         self.seen_message_ids: set[str] = (
             set(seen_message_ids) if seen_message_ids is not None else self.state_store.load_seen_ids()
         )
+        self.image_source_names: dict[str, str] = {}
 
     async def check_qr_login_required(self, page) -> bool:
         """Detect if Zalo Web redirected to the QR code login screen."""
@@ -222,7 +223,8 @@ class ZaloWebPoller:
         except Exception:
             pass
 
-        fetch_url = viewer_url or (_strip_thumbnail_params(candidate_url) if candidate_url else None)
+        raw_fetch_url = viewer_url or (_strip_thumbnail_params(candidate_url) if candidate_url else None)
+        fetch_url = urljoin(page.url, raw_fetch_url) if raw_fetch_url else None
         if fetch_url and fetch_url.startswith(("http://", "https://")):
             try:
                 resp = await context.request.get(fetch_url, timeout=20000)
@@ -232,6 +234,7 @@ class ZaloWebPoller:
                         ext = _ext_from_content_type(resp.headers.get("content-type"), fetch_url)
                         out_path = out_stem.with_suffix(ext)
                         out_path.write_bytes(body)
+                        self.image_source_names[str(out_path)] = Path(urlparse(fetch_url).path).name
                         return str(out_path)
             except Exception as exc:
                 logger.warning("Original image HTTP fetch failed for %s (%s); falling back to screenshot.", fetch_url, exc)
@@ -240,6 +243,8 @@ class ZaloWebPoller:
         try:
             fallback_path = out_stem.with_suffix(".png")
             await img_locator.screenshot(path=str(fallback_path))
+            if fetch_url:
+                self.image_source_names[str(fallback_path)] = Path(urlparse(fetch_url).path).name
             return str(fallback_path)
         except Exception as exc:
             logger.warning("Failed both original fetch and fallback screenshot for %s: %s", out_stem.name, exc)
@@ -254,6 +259,7 @@ class ZaloWebPoller:
                 "Playwright is not installed. Run `pip install -e '.[zalo]' && playwright install chromium`."
             ) from exc
 
+        self.image_source_names = {}
         self.config.user_data_dir.mkdir(parents=True, exist_ok=True)
         self.config.download_dir.mkdir(parents=True, exist_ok=True)
 

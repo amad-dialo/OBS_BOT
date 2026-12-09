@@ -5,10 +5,14 @@ import copy
 import os
 import sys
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
+_LOCAL_R1_SRC = Path(__file__).resolve().parents[2] / "src"
+_DEFAULT_R1_SRC = _LOCAL_R1_SRC if (_LOCAL_R1_SRC / "obs_r1").exists() else Path.home() / "amad-dialo/obs_bot/src"
+
 sys.path.insert(0, str(Path(__file__).parent))
-sys.path.insert(0, os.environ.get("R1_SRC", str(Path.home() / "amad-dialo/obs_bot/src")))
+sys.path.insert(0, os.environ.get("R1_SRC", str(_DEFAULT_R1_SRC)))
 from obs_r1 import validator as r1v  # noqa: E402
 from obs_r1.schemas import DocumentType, LineItemRaw, PhieuExtractionRaw, SealExtraction  # noqa: E402
 from r1_adapter import Page, assemble, page_status, parse_qty  # noqa: E402
@@ -35,24 +39,21 @@ _n = [0]
 
 def page(r, caption="8412-10/12"):
     _n[0] += 1
-    res = r1v.validate_and_triage(r, f"img{_n[0]}.jpg", "gemini", "gemini-2.5-flash", caption)
+    res = r1v.validate_and_triage(r, f"img{_n[0]}.jpg", "gemini", "gemini-3.5-flash-lite", caption)
     return Page(_n[0], 100 + _n[0], res.model_dump(mode="json"))
 
 
-def fixed_r1():
-    """Giả lập R1 sau khi bên kia sửa: dấu phẩy là nghìn."""
-    r1v.parse_vn_quantity = lambda s: parse_qty(s)
-
-
 def test_parse_qty_thousands():
-    assert [parse_qty(x) for x in ["8,450", "12,000", "1,250.5", "6", "abc"]] == [8450, 12000, 1250.5, 6, None]
+    assert [parse_qty(x) for x in ["8,450", "12,000", "1.250", "1.250.000", "1,250.5", "6", "abc"]] == [
+        Decimal("8450"), Decimal("12000"), Decimal("1250"), Decimal("1250000"), Decimal("1250.5"), Decimal("6"), None
+    ]
 
 
 def test_current_r1_parser_is_caught():
-    # R1 hiện tại đọc '8,450' = 8.450 -> adapter phát hiện lệch, không cho qua
+    # Giả lập R1 cũ đọc '8,450' = 8.450 -> adapter phát hiện lệch QTY_PARSE_DISAGREE
     orig = r1v.parse_vn_quantity
     try:
-        r1v.parse_vn_quantity = orig
+        r1v.parse_vn_quantity = lambda s: Decimal(s.replace(",", "."))
         a = assemble([page(raw())])
     finally:
         r1v.parse_vn_quantity = orig
@@ -61,55 +62,48 @@ def test_current_r1_parser_is_caught():
 
 
 def test_single_page_after_fix_is_clean():
-    fixed_r1()
     a = assemble([page(raw())])
     assert a.review_reasons == [], a.review_reasons
     assert a.po_numbers == ["4204008914"] and a.has_seal and a.seal_has_signature
 
 
 def test_two_pages_seal_only_on_last_page_is_ok():
-    fixed_r1()
     p1 = page(raw(1, 2, LINES[:2], seal=None))
     p2 = page(raw(2, 2, LINES[2:]))
-    assert p1.result["triage_action"] == "FLAG_NO_SEAL"   # R1 nhìn riêng trang 1 thì báo thiếu dấu
+    assert p1.result["seal_status"] == "PENDING_ALL_PAGES"
+    assert p1.result["status"] == "needs_review"
     a = assemble([p1, p2])
     assert a.review_reasons == [] and len(a.lines) == 3 and a.zalo_message_id == p2.zalo_message_id
 
 
 def test_missing_page_waits():
-    fixed_r1()
     assert assemble([page(raw(1, 2, LINES[:2], seal=None))]) is None
 
 
 def test_retake_keeps_best_photo():
-    fixed_r1()
-    blurry = page(raw(conf=0.5))         # HOLD_REVIEW
-    good = page(raw())                   # ACCEPT
+    blurry = page(raw(conf=0.5))         # needs_review
+    good = page(raw())                   # extracted
     a = assemble([blurry, good])
     assert a.chosen_page_ids == [good.page_id] and a.superseded_page_ids == [blurry.page_id]
     assert a.review_reasons == []
 
 
 def test_no_seal_maps_to_r2_code():
-    fixed_r1()
     a = assemble([page(raw(seal=None))])
     assert a.review_reasons == ["FLAG_NO_SEAL"] and not a.has_seal
 
 
 def test_delivery_note_not_treated_as_po():
-    fixed_r1()
     a = assemble([page(raw(dn="0000009999999999"))])
     assert a.po_numbers == ["4204008914"]
 
 
 def test_caption_mismatch_is_kept_as_reason():
-    fixed_r1()
     a = assemble([page(raw(), caption="8413-10/12")])
-    assert "CAPTION_STORE_MISMATCH" in a.review_reasons
+    assert "STORE_MISMATCH" in a.review_reasons
 
 
 def test_seal_date_and_supplier_checks():
-    fixed_r1()
     s = copy.deepcopy(SEAL)
     s.stamp_date = date(2026, 12, 11)
     r = raw(seal=s)
@@ -120,7 +114,6 @@ def test_seal_date_and_supplier_checks():
 
 
 def test_non_document_ignored_other_document_reviewed():
-    fixed_r1()
     nd = raw(doc=DocumentType.NON_DOCUMENT)
     od = raw(doc=DocumentType.OTHER_DOCUMENT)
     assert page_status(page(nd).result) == "ignored"

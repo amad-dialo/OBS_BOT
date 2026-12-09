@@ -14,7 +14,9 @@ PORTAL_USER, PORTAL_PASS = os.environ.get("PORTAL_USER", "demo"), os.environ.get
 
 # "mock" = đọc đáp án mock/data/truth (không tốn API) ; "r1" = gọi LLM thật qua repo OBS_BOT
 EXTRACTOR = os.environ.get("EXTRACTOR", "mock")
-R1_SRC = os.environ.get("R1_SRC", str(ROOT.parent / "OBS_BOT" / "src"))
+_LOCAL_R1_SRC = ROOT.parent / "src"
+_DEFAULT_R1_SRC = _LOCAL_R1_SRC if (_LOCAL_R1_SRC / "obs_r1").exists() else ROOT.parent / "OBS_BOT" / "src"
+R1_SRC = os.environ.get("R1_SRC", str(_DEFAULT_R1_SRC))
 
 DATA_DIR = Path(os.environ.get("BOT_DATA", ROOT / "data"))       # ảnh tải về, hộp thư giả, profile trình duyệt
 OUTBOX = DATA_DIR / "outbox"

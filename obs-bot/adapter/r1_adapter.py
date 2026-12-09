@@ -26,11 +26,19 @@ ACTOR = "bot:R1-adapter"
 
 
 def parse_qty(raw: str | None) -> Decimal | None:
-    """'8,450' -> 8450 ; '12,000' -> 12000 ; '1,250.5' -> 1250.5"""
+    """'8,450' -> 8450 ; '1.250' -> 1250 ; '1.250.000' -> 1250000 ; '1,250.5' -> 1250.5"""
     if not raw:
         return None
-    s = raw.strip().replace(" ", "").replace(",", "")
-    if not re.fullmatch(r"\d+(\.\d+)?", s):
+    s = raw.strip().replace(" ", "")
+    if not s:
+        return None
+    if re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?", s):
+        s = s.replace(",", "")
+    elif re.fullmatch(r"\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?", s):
+        s = s.replace(".", "").replace(",", ".")
+    elif re.fullmatch(r"\d+,\d{1,2}", s):
+        s = s.replace(",", ".")
+    elif not re.fullmatch(r"\d+(?:\.\d{1,2})?", s):
         return None
     try:
         return Decimal(s)
@@ -47,8 +55,25 @@ def norm_po(po: str | None) -> str | None:
 
 # ---------------- Chọn trang & gom phiếu (logic thuần, test được) ----------------
 
-TRIAGE_RANK = {"ACCEPT": 0, "FLAG_NO_SEAL": 1, "HOLD_REVIEW": 2}
-SEAL_CODES = {"SEAL_MISSING", "SEAL_TEXT_MISMATCH", "SEAL_NO_SIGNATURE", "SEAL_PO_MISMATCH", "SEAL_LOW_CONFIDENCE"}
+STATUS_RANK = {
+    "extracted": 0,
+    "ACCEPT": 0,
+    "FLAG_NO_SEAL": 1,
+    "needs_review": 2,
+    "HOLD_REVIEW": 2,
+    "rejected": 9,
+    "IGNORED": 9,
+}
+SEAL_CODES = {
+    "FLAG_NO_SEAL",
+    "SEAL_MISSING",
+    "SEAL_TEXT_MISMATCH",
+    "SEAL_NO_SIGNATURE",
+    "SEAL_PO_MISMATCH",
+    "SEAL_DATE_MISMATCH",
+    "SEAL_STORE_MISMATCH",
+    "SEAL_LOW_CONFIDENCE",
+}
 # Mã lỗi R1 -> mã R2 hiểu (R2 coi FLAG_NO_SEAL / SEAL_NO_SIGNATURE là "chỉ về dấu", không chặn hoá đơn)
 SEAL_MAP = {"SEAL_MISSING": "FLAG_NO_SEAL", "SEAL_TEXT_MISMATCH": "FLAG_NO_SEAL", "SEAL_NO_SIGNATURE": "SEAL_NO_SIGNATURE"}
 SUPPLIER_RE = re.compile(r"ĐẠI DƯƠNG XANH|OCEAN\s*BLUE|\bOBS\b", re.I)
@@ -100,13 +125,18 @@ class Assembled:
         return hashlib.sha1(json.dumps(key, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def _page_rank(p: Page) -> tuple[int, int, int]:
+    st = p.result.get("status") or p.result.get("triage_action") or ""
+    seal_rank = 0 if p.result.get("seal_status") == "VERIFIED" else 1
+    return (STATUS_RANK.get(st, 9), seal_rank, -p.page_id)
+
+
 def pick_pages(pages: list[Page]) -> tuple[dict[int, Page], list[int]]:
-    """Mỗi số trang giữ 1 ảnh: triage tốt nhất, rồi ảnh mới nhất (page_id lớn hơn)."""
+    """Mỗi số trang giữ 1 ảnh: status/seal tốt nhất, rồi ảnh mới nhất (page_id lớn hơn)."""
     best: dict[int, Page] = {}
     for p in pages:
         cur = best.get(p.page_no)
-        if cur is None or (TRIAGE_RANK.get(p.result["triage_action"], 9), -p.page_id) < \
-                (TRIAGE_RANK.get(cur.result["triage_action"], 9), -cur.page_id):
+        if cur is None or _page_rank(p) < _page_rank(cur):
             best[p.page_no] = p
     chosen = {id(p) for p in best.values()}
     return best, [p.page_id for p in pages if id(p) not in chosen]
@@ -152,12 +182,14 @@ def assemble(pages: list[Page]) -> Assembled | None:
     if not seal.get("has_seal") and "FLAG_NO_SEAL" not in reasons:
         reasons.append("FLAG_NO_SEAL")
 
-    # Kiểm tra bổ sung mà R1 chưa làm
+    # Kiểm tra bổ sung nếu R1 chưa tự phát hiện
     if seal.get("stamp_date") and first.get("ngay_thuc_hien") and seal["stamp_date"] != first["ngay_thuc_hien"]:
-        reasons.append(f"SEAL_DATE_MISMATCH seal={seal['stamp_date']} phieu={first['ngay_thuc_hien']}")
+        if not any(r.startswith("SEAL_DATE_MISMATCH") for r in reasons):
+            reasons.append(f"SEAL_DATE_MISMATCH seal={seal['stamp_date']} phieu={first['ngay_thuc_hien']}")
     supplier = first.get("supplier_name")
     if supplier and not SUPPLIER_RE.search(supplier):
-        reasons.append(f"SUPPLIER_NOT_OBS {supplier!r}")
+        if not any(r.startswith("SUPPLIER_NOT_OBS") for r in reasons):
+            reasons.append(f"SUPPLIER_NOT_OBS {supplier!r}")
 
     # Dòng hàng: nối theo trang, bỏ dòng trùng (stt + mã hàng), tự đọc lại số lượng
     lines, seen = [], set()
@@ -220,10 +252,11 @@ def ingest(cur, result: dict, image_path: str | None = None, *, caption: str | N
     if not row:
         return None
     raw = result["raw"]
+    triage_val = result.get("status") or result.get("triage_action") or "needs_review"
     cur.execute("""INSERT INTO r1_pages (zalo_message_id, so_phieu, page_number, total_pages, triage, status, result)
                    VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
                 (row["id"], raw.get("so_phieu"), raw.get("page_number"), raw.get("total_pages"),
-                 result["triage_action"], page_status(result), json.dumps(result)))
+                 triage_val, page_status(result), json.dumps(result)))
     return cur.fetchone()["id"]
 
 
