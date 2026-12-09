@@ -23,6 +23,8 @@ build/
 *.sqlite3
 .zalo_profile/
 downloads/
+obs-bot/data/
+obs-bot/mock/data/
 
 # Local test outputs & sample files
 *.log

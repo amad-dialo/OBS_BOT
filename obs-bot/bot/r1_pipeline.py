@@ -34,8 +34,8 @@ TRUTH = config.ROOT / "mock" / "data" / "truth"
 
 def extract(item, src_name: str | None) -> R1PageResult:
     if config.EXTRACTOR == "mock":
-        stem = Path(src_name).stem if src_name else Path(item.image_path).stem
-        raw = PhieuExtractionRaw.model_validate_json((TRUTH / f"{stem}.json").read_text(encoding="utf-8"))
+        name = src_name or Path(item.image_path).name
+        raw = PhieuExtractionRaw.model_validate_json((TRUTH / f"{name}.json").read_text(encoding="utf-8"))
         return validate_and_triage(
             raw=raw,
             source_file=item.image_path,
