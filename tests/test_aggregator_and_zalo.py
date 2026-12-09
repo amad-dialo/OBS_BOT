@@ -296,3 +296,14 @@ def test_working_hours_schedule_ict():
     assert is_within_working_hours(datetime(2026, 12, 10, 19, 59, tzinfo=ict)) is True
     assert is_within_working_hours(datetime(2026, 12, 10, 5, 59, tzinfo=ict)) is False
     assert is_within_working_hours(datetime(2026, 12, 10, 20, 0, tzinfo=ict)) is False
+
+
+def test_poller_config_cdp_and_auto_sync():
+    cfg = ZaloPollerConfig(
+        group_name="OBS Test",
+        cdp_url="http://127.0.0.1:9222",
+        auto_click_sync=True,
+    )
+    assert cfg.cdp_url == "http://127.0.0.1:9222"
+    assert cfg.auto_click_sync is True
+    assert cfg.group_name == "OBS Test"

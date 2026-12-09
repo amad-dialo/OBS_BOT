@@ -40,6 +40,10 @@ class ZaloPollerConfig(BaseModel):
     work_end_hour: int = 20
     timezone: str = "Asia/Ho_Chi_Minh"
     headless: bool = True
+    cdp_url: Optional[str] = None
+    auto_click_sync: bool = False
+    wait_for_login_seconds: int = 0
+    dump_dom_path: Optional[Path] = None
     max_error_backoff_seconds: int = 900
 
 
@@ -163,8 +167,20 @@ class ZaloWebPoller:
     QR_LOGIN_SELECTORS = (
         "canvas[class*='qr']",
         "div.qrcode",
+        "div[class*='qrcode']",
+        "img[alt*='QR']",
+        "text=Đăng nhập qua mã QR",
         "text=Đăng nhập với mã QR",
+        "text=Quét mã QR",
         "text=Log in with QR code",
+        "text=Scan QR",
+    )
+
+    SEARCH_INPUT_SELECTOR = (
+        "input#contact-search-input, "
+        "input[placeholder*='Tìm kiếm'], "
+        "input[placeholder*='Tìm'], "
+        "input[placeholder*='Search']"
     )
 
     VIEWER_IMG_SELECTORS = (
@@ -192,6 +208,8 @@ class ZaloWebPoller:
 
     async def check_qr_login_required(self, page) -> bool:
         """Detect if Zalo Web redirected to the QR code login screen."""
+        if "id.zalo.me" in (page.url or ""):
+            return True
         for selector in self.QR_LOGIN_SELECTORS:
             try:
                 locator = page.locator(selector).first
@@ -260,52 +278,169 @@ class ZaloWebPoller:
             ) from exc
 
         self.image_source_names = {}
-        self.config.user_data_dir.mkdir(parents=True, exist_ok=True)
         self.config.download_dir.mkdir(parents=True, exist_ok=True)
+        if not self.config.cdp_url:
+            self.config.user_data_dir.mkdir(parents=True, exist_ok=True)
 
         async with async_playwright() as p:
-            context = await p.chromium.launch_persistent_context(
-                user_data_dir=str(self.config.user_data_dir),
-                headless=self.config.headless,
+            if self.config.cdp_url:
+                browser = await p.chromium.connect_over_cdp(self.config.cdp_url)
+                if not browser.contexts:
+                    raise RuntimeError(f"No browser contexts found via CDP at {self.config.cdp_url}")
+                context = browser.contexts[0]
+                existing_zalo = next(
+                    (pg for pg in context.pages if "zalo.me" in (pg.url or "")),
+                    None,
+                )
+                created_page = None
+                try:
+                    if existing_zalo is not None:
+                        page = existing_zalo
+                    else:
+                        created_page = await context.new_page()
+                        page = created_page
+                        await page.goto(self.config.zalo_url, wait_until="domcontentloaded", timeout=30000)
+
+                    return await self._prepare_and_scrape(page, context)
+                finally:
+                    if created_page is not None:
+                        await created_page.close()
+            else:
+                context = await p.chromium.launch_persistent_context(
+                    user_data_dir=str(self.config.user_data_dir),
+                    headless=self.config.headless,
+                )
+                try:
+                    page = context.pages[0] if context.pages else await context.new_page()
+                    if not self.config.headless:
+                        await page.bring_to_front()
+                    await page.goto(self.config.zalo_url, wait_until="domcontentloaded", timeout=30000)
+                    return await self._prepare_and_scrape(page, context)
+                finally:
+                    await context.close()
+
+    async def _prepare_and_scrape(self, page, context) -> list[ZaloRawMessage]:
+        # Wait for Zalo Web bootstrap ("Đang đăng nhập...") to settle to either QR login or chat UI
+        try:
+            await page.wait_for_function(
+                """() => location.hostname.includes('id.zalo.me') ||
+                         !!document.querySelector("input#contact-search-input, input[placeholder*='Tìm kiếm'], input[placeholder*='Search']")""",
+                timeout=25000,
             )
-            try:
-                page = context.pages[0] if context.pages else await context.new_page()
-                await page.goto(self.config.zalo_url, wait_until="domcontentloaded", timeout=30000)
-                await page.wait_for_timeout(3000)
+        except Exception:
+            await page.wait_for_timeout(3000)
 
-                if await self.check_qr_login_required(page):
-                    qr_path = self.config.download_dir / f"zalo_qr_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
-                    await page.screenshot(path=str(qr_path))
-                    if self.on_qr_expired is not None:
-                        await self.on_qr_expired(qr_path)
-                    return []
+        if await self.check_qr_login_required(page):
+            qr_path = self.config.download_dir / f"zalo_qr_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+            await page.screenshot(path=str(qr_path))
+            if self.on_qr_expired is not None:
+                await self.on_qr_expired(qr_path)
+            if self.config.wait_for_login_seconds <= 0:
+                return []
+            logger.info(
+                "Waiting up to %ds for manual QR scan in browser...",
+                self.config.wait_for_login_seconds,
+            )
+            await page.wait_for_function(
+                "() => !location.hostname.includes('id.zalo.me')",
+                timeout=self.config.wait_for_login_seconds * 1000,
+            )
+            await page.wait_for_timeout(4000)
 
-                return await self._scrape_group_messages(page, context)
-            finally:
-                await context.close()
+        try:
+            return await self._scrape_group_messages(page, context)
+        except Exception:
+            if self.config.dump_dom_path is not None:
+                await self._dump_dom_diagnostic(page, self.config.dump_dom_path)
+            raise
 
     async def _scrape_group_messages(self, page, context) -> list[ZaloRawMessage]:
         """Navigate to the OBS Zalo group, extract message timestamps, and download full-res photos."""
-        search_box = page.locator("input#contact-search-input, input[placeholder*='Tìm kiếm']").first
-        await search_box.click(timeout=10000)
-        await search_box.fill(self.config.group_name)
-        await page.wait_for_timeout(1500)
+        already_in_group = False
+        try:
+            header_loc = page.locator("header, #header, .header-title").first
+            mv_loc = page.locator("#messageViewContainer").first
+            if await header_loc.count() > 0 and await mv_loc.is_visible(timeout=800):
+                header_txt = await header_loc.inner_text()
+                if self.config.group_name in header_txt:
+                    already_in_group = True
+        except Exception:
+            already_in_group = False
 
-        group_item = page.locator(f"text={self.config.group_name}").first
-        await group_item.click(timeout=10000)
-        await page.wait_for_timeout(2000)
+        if not already_in_group:
+            search_box = page.locator(self.SEARCH_INPUT_SELECTOR).first
+            await search_box.click(timeout=15000)
+            await search_box.fill(self.config.group_name)
+            await page.wait_for_timeout(1800)
 
-        msg_nodes = await page.locator("div.chat-item, div[data-id]").all()
+            group_selectors = (
+                f"div[id^='group-item-']:has-text('{self.config.group_name}')",
+                f"div.conv-item:has-text('{self.config.group_name}')",
+                f"p.contact:text-is('{self.config.group_name}')",
+                f"text={self.config.group_name}",
+            )
+            clicked = False
+            for sel in group_selectors:
+                try:
+                    loc = page.locator(sel).first
+                    if await loc.is_visible(timeout=2500):
+                        await loc.click(timeout=5000)
+                        clicked = True
+                        break
+                except Exception:
+                    continue
+            if not clicked:
+                await page.locator(f"text={self.config.group_name}").first.click(timeout=10000)
+
+            await page.wait_for_timeout(2500)
+
+        # Scope strictly to chat container so sidebar buttons (e.g. Phân loại) are never scraped
+        msg_nodes = []
+        chat_container = page.locator("#messageViewContainer, #chat").first
+        if await chat_container.count() > 0:
+            msg_nodes = await chat_container.locator("div.chat-item, div[id^='bb_msg_id_'], div[data-id]").all()
+            if not msg_nodes:
+                try:
+                    sync_btn = chat_container.locator("text=Đồng bộ ngay").first
+                    if await sync_btn.is_visible(timeout=1000):
+                        if self.config.auto_click_sync:
+                            logger.info("Clicking 'Đồng bộ ngay' in %r...", self.config.group_name)
+                            await sync_btn.click(timeout=5000)
+                            await page.wait_for_timeout(3500)
+                            msg_nodes = await chat_container.locator(
+                                "div.chat-item, div[id^='bb_msg_id_'], div[data-id]"
+                            ).all()
+                        else:
+                            logger.warning(
+                                "Zalo Web chat %r shows 'Đồng bộ ngay' (no synced messages in this browser session yet).",
+                                self.config.group_name,
+                            )
+                except Exception:
+                    pass
+        else:
+            msg_nodes = await page.locator("div.chat-item").all()
+
+        if not msg_nodes and self.config.dump_dom_path is not None:
+            await self._dump_dom_diagnostic(page, self.config.dump_dom_path)
+
         collected: list[ZaloRawMessage] = []
         tz = _get_tz(self.config.timezone)
         current_day_ref = datetime.now(tz).date()
 
-        for node in msg_nodes:
-            msg_id = await node.get_attribute("data-id")
+        for idx_node, node in enumerate(msg_nodes):
+            msg_id = (
+                (await node.get_attribute("data-id"))
+                or (await node.get_attribute("data-qid"))
+                or (await node.get_attribute("id"))
+            )
             if not msg_id or msg_id in self.seen_message_ids or self.state_store.has_seen(msg_id):
                 continue
 
-            sender_id = (await node.get_attribute("data-sender-id")) or "unknown"
+            sender_id = (
+                (await node.get_attribute("data-sender-id"))
+                or (await node.get_attribute("data-uid"))
+                or "unknown"
+            )
 
             # Extract real message send timestamp from DOM attribute or time label
             raw_time = (await node.get_attribute("data-time")) or (await node.get_attribute("data-timestamp"))
@@ -325,7 +460,7 @@ class ZaloWebPoller:
             # Extract text excluding send-time child noise if possible
             text_content: Optional[str] = None
             try:
-                text_el = node.locator("div.text, span.text, div[class*='message-text']").first
+                text_el = node.locator("div.text, span.text, div[class*='message-text'], span[data-id='txt_msg']").first
                 if await text_el.count() > 0:
                     text_content = (await text_el.inner_text()).strip() or None
                 else:
@@ -337,8 +472,17 @@ class ZaloWebPoller:
             downloaded_paths: list[str] = []
             for idx, img in enumerate(img_locators, start=1):
                 src = await img.get_attribute("src")
+                cls = (await img.get_attribute("class")) or ""
                 if not src or src.startswith("data:image/svg"):
                     continue
+                if "avatar" in cls.lower() or "avatar" in src.lower() or "emoji" in cls.lower():
+                    continue
+                try:
+                    box = await img.bounding_box()
+                    if box and box["width"] < 60 and box["height"] < 60:
+                        continue
+                except Exception:
+                    pass
                 out_stem = self.config.download_dir / f"{msg_id}_img{idx}"
                 saved_path = await self._download_original_image(page, context, img, out_stem)
                 if saved_path:
@@ -358,7 +502,34 @@ class ZaloWebPoller:
                     )
                 )
 
+        if not collected and self.config.dump_dom_path is not None:
+            await self._dump_dom_diagnostic(page, self.config.dump_dom_path)
+
         return collected
+
+    async def _dump_dom_diagnostic(self, page, dump_path: Path) -> None:
+        """Save lightweight DOM diagnostics if live Zalo Web selectors need inspection."""
+        try:
+            dump_path.parent.mkdir(parents=True, exist_ok=True)
+            info = await page.evaluate(
+                """() => {
+                    const container = document.querySelector('#messageViewContainer') || document.querySelector('#chat') || document.body;
+                    const html = container ? container.innerHTML.slice(0, 40000) : '';
+                    return {
+                        url: location.href,
+                        title: document.title,
+                        dataIds: document.querySelectorAll('[data-id]').length,
+                        chatItems: document.querySelectorAll('.chat-item').length,
+                        bbMsgs: document.querySelectorAll('[id^="bb_msg_id_"]').length,
+                        htmlPreview: html
+                    };
+                }"""
+            )
+            import json
+            dump_path.write_text(json.dumps(info, indent=2, ensure_ascii=False), encoding="utf-8")
+            logger.info("Saved DOM diagnostic to %s", dump_path)
+        except Exception as exc:
+            logger.warning("Failed to dump DOM diagnostic: %s", exc)
 
     async def run_forever(
         self,
