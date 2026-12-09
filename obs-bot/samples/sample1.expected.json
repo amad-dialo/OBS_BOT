@@ -1,0 +1,54 @@
+{
+  "image": "sample1.png",
+  "caption": null,
+  "model": "(đọc tay bởi Claude trong thread, chưa gọi API)",
+  "status": "extracted",
+  "review_reasons": [],
+  "extraction": {
+    "is_phieu_nhap_kho": true,
+    "phieu_no": "5209841720",
+    "delivery_note": "0000004204008914",
+    "supplier": "2004819 CTY TNHH HẢI SẢN ĐẠI DƯƠNG XANH",
+    "store_code": "8412",
+    "delivery_date": "2026-12-10",
+    "po_numbers": [
+      "4204008914"
+    ],
+    "lines": [
+      {
+        "item_code": "10824109",
+        "item_text": "Cá Hồi Nauy Fillet Tươi 2-3kg/miếng",
+        "unit": "KILOGRAM",
+        "qty_raw": "8,450",
+        "qty_ordered": null,
+        "qty_received": 8450.0,
+        "unclear": false
+      },
+      {
+        "item_code": "10824115",
+        "item_text": "Cá Thu Phấn Cắt Khúc Khay 500g",
+        "unit": "KHAY",
+        "qty_raw": "12,000",
+        "qty_ordered": null,
+        "qty_received": 12000.0,
+        "unclear": false
+      },
+      {
+        "item_code": "10824204",
+        "item_text": "Tôm Sú Tươi Size 25-30 con/kg",
+        "unit": "KILOGRAM",
+        "qty_raw": "6,200",
+        "qty_ordered": null,
+        "qty_received": 6200.0,
+        "unclear": false
+      }
+    ],
+    "has_seal_da_nhan_hang": true,
+    "seal_store_code": null,
+    "seal_store_text": "FM+ HBT 142 NGUYỄN DU",
+    "seal_po_no": "4204008914",
+    "seal_date": "2026-12-10",
+    "seal_has_signature": true,
+    "notes": "Phiếu in sạch, không có chỗ sửa tay. Dấu không ghi mã cửa hàng, chỉ ghi tên."
+  }
+}
