@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import re
 from datetime import date, datetime, timedelta, timezone, tzinfo
@@ -184,6 +185,7 @@ class ZaloWebPoller:
     )
 
     VIEWER_IMG_SELECTORS = (
+        "img.zimg-el:not(.fit_contain)",
         "img.image-show__img",
         "img[class*='viewer']",
         "div.image-viewer img",
@@ -219,8 +221,36 @@ class ZaloWebPoller:
                 continue
         return False
 
+    async def _fetch_blob_bytes(self, page, blob_url: str) -> Optional[tuple[bytes, str]]:
+        """Read a browser `blob:` URL directly in the page context."""
+        try:
+            res = await page.evaluate(
+                """async (u) => {
+                    const resp = await fetch(u);
+                    const blob = await resp.blob();
+                    const ct = resp.headers.get('content-type') || blob.type || '';
+                    const b64 = await new Promise((resolve, reject) => {
+                        const reader = new FileReader();
+                        reader.onloadend = () => {
+                            const s = String(reader.result || '');
+                            const comma = s.indexOf(',');
+                            resolve(comma >= 0 ? s.slice(comma + 1) : '');
+                        };
+                        reader.onerror = reject;
+                        reader.readAsDataURL(blob);
+                    });
+                    return { b64, ct };
+                }""",
+                blob_url,
+            )
+            if res and res.get("b64"):
+                return base64.b64decode(res["b64"]), res.get("ct", "")
+        except Exception as exc:
+            logger.warning("Failed to read blob URL %s: %s", blob_url, exc)
+        return None
+
     async def _download_original_image(self, page, context, img_locator, out_stem: Path) -> Optional[str]:
-        """Download full-resolution original image bytes instead of thumbnail screenshots."""
+        """Download full-resolution original image bytes (HD viewer / blob / HTTP) instead of thumbnail screenshots."""
         candidate_url: Optional[str] = None
         for attr in ("data-original", "data-src", "src"):
             val = await img_locator.get_attribute(attr)
@@ -228,20 +258,51 @@ class ZaloWebPoller:
                 candidate_url = val
                 break
 
-        # Try clicking the chat thumbnail to open Zalo's full-res lightbox viewer
+        # Open Zalo's lightbox viewer (force=True bypasses corner reaction/HD overlay)
         viewer_url: Optional[str] = None
+        viewer_opened = False
         try:
-            await img_locator.click(timeout=2000)
+            await img_locator.click(force=True, timeout=3000)
+            await page.wait_for_timeout(1500)
+            viewer_opened = True
             for selector in self.VIEWER_IMG_SELECTORS:
                 viewer_img = page.locator(selector).first
-                if await viewer_img.is_visible(timeout=1500):
+                if await viewer_img.is_visible(timeout=1200):
                     viewer_url = await viewer_img.get_attribute("src")
                     break
-            await page.keyboard.press("Escape")
+            if not viewer_url:
+                viewer_url = await page.evaluate(
+                    """() => {
+                        const imgs = Array.from(document.querySelectorAll('img')).filter(i => i.naturalWidth >= 400);
+                        if (!imgs.length) return null;
+                        imgs.sort((a, b) => (b.naturalWidth * b.naturalHeight) - (a.naturalWidth * a.naturalHeight));
+                        return imgs[0].src || null;
+                    }"""
+                )
         except Exception:
             pass
 
         raw_fetch_url = viewer_url or (_strip_thumbnail_params(candidate_url) if candidate_url else None)
+
+        try:
+            # 1. Handle Zalo Web `blob:` URLs while viewer is still open (closing revokes the blob)
+            if raw_fetch_url and raw_fetch_url.startswith("blob:"):
+                blob_res = await self._fetch_blob_bytes(page, raw_fetch_url)
+                if blob_res:
+                    body, ct = blob_res
+                    ext = _ext_from_content_type(ct, raw_fetch_url)
+                    out_path = out_stem.with_suffix(ext)
+                    out_path.write_bytes(body)
+                    return str(out_path)
+        finally:
+            if viewer_opened:
+                try:
+                    await page.keyboard.press("Escape")
+                    await page.wait_for_timeout(300)
+                except Exception:
+                    pass
+
+        # 2. Handle HTTP/HTTPS URLs (including relative URLs like `/zalo/img/...`)
         fetch_url = urljoin(page.url, raw_fetch_url) if raw_fetch_url else None
         if fetch_url and fetch_url.startswith(("http://", "https://")):
             try:
@@ -257,7 +318,7 @@ class ZaloWebPoller:
             except Exception as exc:
                 logger.warning("Original image HTTP fetch failed for %s (%s); falling back to screenshot.", fetch_url, exc)
 
-        # Fallback to element screenshot only if original URL fetch failed
+        # 3. Fallback to element screenshot only if original URL fetch failed
         try:
             fallback_path = out_stem.with_suffix(".png")
             await img_locator.screenshot(path=str(fallback_path))
@@ -394,11 +455,17 @@ class ZaloWebPoller:
 
             await page.wait_for_timeout(2500)
 
-        # Scope strictly to chat container so sidebar buttons (e.g. Phân loại) are never scraped
+        # Scope strictly to chat bubbles so nested UI controls (reaction buttons, overlays) are never scraped
         msg_nodes = []
         chat_container = page.locator("#messageViewContainer, #chat").first
         if await chat_container.count() > 0:
-            msg_nodes = await chat_container.locator("div.chat-item, div[id^='bb_msg_id_'], div[data-id]").all()
+            # Wait briefly for lazy-loaded photo <img> elements (LQIP -> zimg-el) to finish mounting
+            try:
+                if await chat_container.locator(".photo-message-v2, .img-msg-v2").count() > 0:
+                    await chat_container.locator("img.zimg-el").first.wait_for(state="visible", timeout=6000)
+            except Exception:
+                pass
+            msg_nodes = await chat_container.locator("div[id^='bb_msg_id_'], div.chat-item").all()
             if not msg_nodes:
                 try:
                     sync_btn = chat_container.locator("text=Đồng bộ ngay").first
@@ -407,9 +474,7 @@ class ZaloWebPoller:
                             logger.info("Clicking 'Đồng bộ ngay' in %r...", self.config.group_name)
                             await sync_btn.click(timeout=5000)
                             await page.wait_for_timeout(3500)
-                            msg_nodes = await chat_container.locator(
-                                "div.chat-item, div[id^='bb_msg_id_'], div[data-id]"
-                            ).all()
+                            msg_nodes = await chat_container.locator("div[id^='bb_msg_id_'], div.chat-item").all()
                         else:
                             logger.warning(
                                 "Zalo Web chat %r shows 'Đồng bộ ngay' (no synced messages in this browser session yet).",
@@ -457,13 +522,17 @@ class ZaloWebPoller:
                 logger.warning("Could not parse Zalo timestamp (%r) for msg %s; falling back to now.", raw_time, msg_id)
                 msg_ts = datetime.now(tz)
 
-            # Extract text excluding send-time child noise if possible
+            # Extract real text only (skip reaction-bar emojis & timestamps on real Zalo bubbles)
+            is_real_bubble = msg_id.startswith("bb_msg_id_")
             text_content: Optional[str] = None
             try:
-                text_el = node.locator("div.text, span.text, div[class*='message-text'], span[data-id='txt_msg']").first
+                text_el = node.locator(
+                    "div.text, span.text, div[class*='message-text'], span[data-id='txt_msg'], "
+                    "div[data-id='txt_msg'], .card-text, .photo-caption"
+                ).first
                 if await text_el.count() > 0:
                     text_content = (await text_el.inner_text()).strip() or None
-                else:
+                elif not is_real_bubble:
                     text_content = (await node.inner_text()).strip() or None
             except Exception:
                 text_content = None
@@ -475,7 +544,7 @@ class ZaloWebPoller:
                 cls = (await img.get_attribute("class")) or ""
                 if not src or src.startswith("data:image/svg"):
                     continue
-                if "avatar" in cls.lower() or "avatar" in src.lower() or "emoji" in cls.lower():
+                if any(tok in cls.lower() for tok in ("avatar", "react", "emoji")) or "avatar" in src.lower():
                     continue
                 try:
                     box = await img.bounding_box()
@@ -488,10 +557,9 @@ class ZaloWebPoller:
                 if saved_path:
                     downloaded_paths.append(saved_path)
 
-            self.seen_message_ids.add(msg_id)
-            self.state_store.mark_seen(msg_id, sender_id=sender_id, sent_at=msg_ts)
-
             if text_content or downloaded_paths:
+                self.seen_message_ids.add(msg_id)
+                self.state_store.mark_seen(msg_id, sender_id=sender_id, sent_at=msg_ts)
                 collected.append(
                     ZaloRawMessage(
                         message_id=msg_id,
