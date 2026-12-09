@@ -52,7 +52,7 @@ class PhieuVLMExtractor:
         if model:
             self.model = model
         elif self.provider == "gemini":
-            self.model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+            self.model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
         else:
             self.model = os.getenv("OPENAI_MODEL", "gpt-4o")
 
