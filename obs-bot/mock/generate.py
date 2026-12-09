@@ -1,9 +1,13 @@
-"""Sinh DỮ LIỆU GIẢ cho 3 hệ thống bên ngoài (AMIS, portal FreshMart+, nhóm Zalo) + dữ liệu danh mục.
+"""Sinh DỮ LIỆU GIẢ cho 2 hệ thống bên ngoài (AMIS, portal FreshMart+) + hộp thư ảnh phiếu + danh mục.
+
+Không giả lập Zalo nữa: ảnh phiếu tài xế gửi được thả vào 1 THƯ MỤC (inbox), mỗi "tin" là 1 file .json
+(người gửi, giờ gửi, caption, danh sách ảnh) nằm cạnh ảnh. Bot R1 đọc thư mục này.
 
 Mỗi PO là 1 "tình huống" kế toán hay gặp. Chạy:  python mock/generate.py
 Kết quả:
-  mock/data/mock.db          SQLite = "database" của AMIS / portal / Zalo giả (KHÔNG phải Postgres của bot)
-  mock/data/zalo_img/*.png   ảnh phiếu nhập kho vẽ bằng Pillow (giống bố cục phiếu thật)
+  mock/data/mock.db          SQLite = "database" của AMIS / portal giả (KHÔNG phải Postgres của bot)
+  mock/data/inbox/*.png      ảnh phiếu nhập kho vẽ bằng Pillow (giống bố cục phiếu thật)
+  mock/data/inbox/*.json     1 file = 1 tin gửi ảnh: {id, sender_id, sender_name, ts, text, images}
   mock/data/truth/*.json     "đáp án" của từng ảnh -> extractor giả dùng khi không có API key
   masterdata/*.csv           danh mục: hàng hoá, cửa hàng (file Excel trên Drive), khách hàng
 """
@@ -47,32 +51,32 @@ T0 = datetime(2026, 12, 10, 8, 0)
 SCENARIOS = [
     dict(id="S1", po="4204009001", store="8412", note="Khớp hoàn toàn -> MATCH",
          lines={"10824109": (1250, 1250, 1250), "10824204": (620, 620, 620)},
-         zalo=[dict(t=0, sender="u1", caption="8412-10/12")]),
+         sends=[dict(t=0, sender="u1", caption="8412-10/12")]),
     dict(id="S2", po="4204009002", store="8415", note="Giao thiếu mực 40kg -> HOLD SHORT_DELIVERY",
          lines={"10824310": (2000, 2000, 1960), "10824415": (300, 300, 300)},
-         zalo=[dict(t=5, sender="u2", caption="8415-10/12")]),
+         sends=[dict(t=5, sender="u2", caption="8415-10/12")]),
     dict(id="S3", po="4204009003", store="8420", note="Đơn giá tôm trên AMIS khác PO -> HOLD PRICE_MISMATCH",
          lines={"10824115": (1200, 1200, 1200), "10824204": (400, 400, 400)}, amis_price={"10824204": 300_000},
-         zalo=[dict(t=9, sender="u1", caption="8420-10/12")]),
+         sends=[dict(t=9, sender="u1", caption="8420-10/12")]),
     dict(id="S4", po="4204009004", store="8412", note="Phiếu KHÔNG có dấu -> vẫn xuất HĐ, không gửi phiếu, báo kế toán",
          lines={"10824415": (500, 500, 500)}, seal=None,
-         zalo=[dict(t=14, sender="u2", caption="8412-10/12")]),
+         sends=[dict(t=14, sender="u2", caption="8412-10/12")]),
     dict(id="S5", po="4204009005", store="8415", note="Phiếu 2 trang gửi dạng album 1 caption, dấu ở trang 2 -> MATCH",
          lines={"10824109": (900, 900, 900), "10824115": (2400, 2400, 2400), "10824204": (750, 750, 750),
                 "10824310": (1100, 1100, 1100), "10824415": (640, 640, 640)},
          pages=[["10824109", "10824115", "10824204"], ["10824310", "10824415"]],
-         zalo=[dict(t=20, sender="u1", caption="8415-10/12", album=True)]),
+         sends=[dict(t=20, sender="u1", caption="8415-10/12", album=True)]),
     dict(id="S6", po="4204009006", store="8420", note="Ảnh đầu bị mờ, 3 phút sau chụp lại -> lấy ảnh chụp lại -> MATCH",
          lines={"10824109": (800, 800, 800)},
-         zalo=[dict(t=26, sender="u2", caption="8420-10/12", blurry=True), dict(t=29, sender="u2", caption="8420-10/12")]),
+         sends=[dict(t=26, sender="u2", caption="8420-10/12", blurry=True), dict(t=29, sender="u2", caption="8420-10/12")]),
     dict(id="S8", po="4204009007", store="8412", note="Ảnh không caption, caption gửi riêng 40 giây sau -> MATCH",
          lines={"10824204": (1500, 1500, 1500)},
-         zalo=[dict(t=33, sender="u1", caption=None, caption_after_s=40)]),
+         sends=[dict(t=33, sender="u1", caption=None, caption_after_s=40)]),
     dict(id="S9", po="4204009008", store="8415", note="AMIS gõ nhầm 9,000 thay vì 900 -> HOLD; Minh bấm 'Sửa AMIS theo phiếu' -> MATCH",
          lines={"10824109": (900, 9000, 900)},
-         zalo=[dict(t=38, sender="u2", caption="8415-10/12")]),
+         sends=[dict(t=38, sender="u2", caption="8415-10/12")]),
 ]
-EXTRA_ZALO = [  # ảnh không phải phiếu
+EXTRA_IMAGES = [  # ảnh không phải phiếu
     dict(id="S7", t=12, sender="u1", kind="truck", text="xe tới kho 8412 rồi nhé", note="Ảnh xe giao hàng -> IGNORED"),
     dict(id="S10", t=41, sender="u2", kind="return_slip", text=None, note="Phiếu TRẢ hàng (tài liệu khác) -> người xem"),
 ]
@@ -192,11 +196,34 @@ def truth_for(so_phieu, po, store, codes, qty, page, total, seal, blurry) -> dic
 
 # ---------------- Ghi ra ----------------
 
+INBOX = DATA / "inbox"
+
+
+def write_truth_index() -> None:
+    """truth/index.json: hash ảnh -> tên ảnh (để extractor giả vẫn tìm ra đáp án nếu ảnh bị đổi tên)."""
+    import hashlib
+    idx = {hashlib.sha256(f.read_bytes()).hexdigest(): f.name for f in INBOX.glob("*.png")}
+    (DATA / "truth" / "index.json").write_text(json.dumps(idx, indent=1), encoding="utf-8")
+
+
+def write_inbox_msg(mid: str, sender: str, ts: datetime, text, images: list[str]) -> None:
+    """Ghi 1 "tin gửi ảnh" vào inbox. Ghi file tạm rồi đổi tên để bot không đọc phải file viết dở."""
+    tmp = INBOX / f".{mid}.json.tmp"
+    tmp.write_text(json.dumps({"id": mid, "sender_id": sender, "sender_name": SENDERS.get(sender, sender),
+                               "ts": ts.isoformat(), "text": text, "images": images}, ensure_ascii=False, indent=1),
+                   encoding="utf-8")
+    tmp.replace(INBOX / f"{mid}.json")
+
+
+def next_msg_id(prefix: str) -> str:
+    return f"{prefix}{len(list(INBOX.glob(f'{prefix}*.json'))) + 1:03d}"
+
+
 def main() -> None:
     random.seed(7)
     if DATA.exists():
         shutil.rmtree(DATA)
-    (DATA / "zalo_img").mkdir(parents=True)
+    INBOX.mkdir(parents=True)
     (DATA / "truth").mkdir()
     MASTER.mkdir(exist_ok=True)
 
@@ -208,7 +235,6 @@ def main() -> None:
     CREATE TABLE amis_invoices (invoice_no TEXT PRIMARY KEY, order_no TEXT, total REAL, issued_at TEXT);
     CREATE TABLE portal_pos (po_no TEXT PRIMARY KEY, store_code TEXT, po_date TEXT, status TEXT);
     CREATE TABLE portal_lines (po_no TEXT, fm_code TEXT, name TEXT, qty REAL, price REAL);
-    CREATE TABLE zalo_msgs (id TEXT PRIMARY KEY, sender_id TEXT, sender_name TEXT, ts TEXT, text TEXT, images TEXT);
     """)
     msgs: list[tuple] = []
     n_msg = [0]
@@ -216,7 +242,7 @@ def main() -> None:
     def add_msg(t: datetime, sender: str, text, images):
         n_msg[0] += 1
         mid = f"m{n_msg[0]:03d}"
-        msgs.append((mid, sender, SENDERS[sender], t.isoformat(), text, json.dumps(images)))
+        msgs.append((mid, sender, t, text, images))
         return mid
 
     for i, s in enumerate(SCENARIOS, start=1):
@@ -235,12 +261,12 @@ def main() -> None:
         recv = {c: v[2] for c, v in s["lines"].items()}
         pages = s.get("pages") or [list(s["lines"])]
         seal = s.get("seal", {"signature": True})
-        for z_i, z in enumerate(s["zalo"]):
+        for z_i, z in enumerate(s["sends"]):
             files = []
             for p_i, codes in enumerate(pages, start=1):
                 fname = f"{s['id']}_{z_i}_p{p_i}.png"
                 render_phieu(so_phieu, po, store, codes, recv, p_i, len(pages),
-                             seal if p_i == len(pages) else None, z.get("blurry", False)).save(DATA / "zalo_img" / fname)
+                             seal if p_i == len(pages) else None, z.get("blurry", False)).save(INBOX / fname)
                 (DATA / "truth" / f"{fname}.json").write_text(json.dumps(
                     truth_for(so_phieu, po, store, codes, recv, p_i, len(pages), seal, z.get("blurry", False)),
                     ensure_ascii=False, indent=1), encoding="utf-8")
@@ -250,17 +276,18 @@ def main() -> None:
             if z.get("caption_after_s"):
                 add_msg(t + timedelta(seconds=z["caption_after_s"]), z["sender"], f"{store}-10/12", [])
 
-    for e in EXTRA_ZALO:
+    for e in EXTRA_IMAGES:
         fname = f"{e['id']}.png"
-        (render_truck() if e["kind"] == "truck" else render_return_slip()).save(DATA / "zalo_img" / fname)
+        (render_truck() if e["kind"] == "truck" else render_return_slip()).save(INBOX / fname)
         doc = "NON_DOCUMENT" if e["kind"] == "truck" else "OTHER_DOCUMENT"
         (DATA / "truth" / f"{fname}.json").write_text(json.dumps(
             {"document_type": doc, "is_blurry_or_cropped": False, "overall_confidence": 0.95,
              "line_items": [], "seal": None, "notes": e["note"]}, ensure_ascii=False), encoding="utf-8")
         add_msg(T0 + timedelta(minutes=e["t"]), e["sender"], e["text"], [fname])
 
-    msgs.sort(key=lambda m: m[3])
-    db.executemany("INSERT INTO zalo_msgs VALUES (?,?,?,?,?,?)", msgs)
+    write_truth_index()
+    for m in sorted(msgs, key=lambda m: m[2]):
+        write_inbox_msg(*m)
     db.commit()
 
     with open(MASTER / "items.csv", "w", newline="", encoding="utf-8") as f:
@@ -279,9 +306,9 @@ def main() -> None:
         w.writerow(CLIENT)
     (DATA / "scenarios.json").write_text(json.dumps(
         [{"id": s["id"], "po": s["po"], "note": s["note"]} for s in SCENARIOS] +
-        [{"id": e["id"], "po": None, "note": e["note"]} for e in EXTRA_ZALO], ensure_ascii=False, indent=1),
+        [{"id": e["id"], "po": None, "note": e["note"]} for e in EXTRA_IMAGES], ensure_ascii=False, indent=1),
         encoding="utf-8")
-    print(f"OK: {len(SCENARIOS)} PO, {len(msgs)} tin Zalo, {len(list((DATA / 'zalo_img').iterdir()))} ảnh -> {DATA}")
+    print(f"OK: {len(SCENARIOS)} PO, {len(msgs)} tin gửi ảnh, {len(list(INBOX.glob('*.png')))} ảnh -> {DATA}")
 
 
 if __name__ == "__main__":

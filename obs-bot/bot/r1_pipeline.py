@@ -1,29 +1,32 @@
-"""R1 đầu-cuối: Zalo Web -> ảnh + caption -> đọc phiếu -> gom trang -> bảng phieu (cho R2).
+"""R1 đầu-cuối: THƯ MỤC INBOX (ảnh phiếu + file .json mỗi tin) -> đọc phiếu -> gom trang -> bảng phieu (cho R2).
 
-Dùng trực tiếp CODE CỦA REPO R1 (`src/obs_r1`): ZaloWebPoller, group_zalo_messages,
-validate_and_triage, PhieuAggregator, SQLiteStateStore.
+Không dùng Zalo nữa. Mỗi "tin gửi ảnh" là 1 file .json trong inbox (mặc định mock/data/inbox/):
+    {"id": "m001", "sender_id": "u1", "sender_name": "Tài xế Hùng", "ts": "2026-12-10T08:00:00",
+     "text": "8412-10/12", "images": ["S1_0_p1.png"]}
+Ảnh nằm cùng thư mục. Tin chỉ có chữ (images rỗng) = caption gửi riêng.
+
+Vẫn dùng CODE CỦA REPO R1 (`src/obs_r1`): group_zalo_messages (gom album + caption gửi riêng),
+validate_and_triage, PhieuAggregator. Chạy lại bao nhiêu lần cũng được: ảnh đã đọc bị bỏ qua (theo id tin + hash ảnh).
 
 Chạy:  python -m bot.r1_pipeline            (EXTRACTOR=mock: dùng đáp án; EXTRACTOR=r1: gọi LLM thật)
 """
 from __future__ import annotations
 
-import asyncio
+import hashlib
 import json
 import sys
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
-from bot import config, mailer
+from bot import config
 from bot.db import audit, connect
 
 sys.path.insert(0, config.R1_SRC)
 from obs_r1.aggregator import PhieuAggregator  # noqa: E402
 from obs_r1.schemas import DocumentType, PhieuExtractionRaw, R1PageResult, R1Status, SealStatus  # noqa: E402
-from obs_r1.state_store import SQLiteStateStore  # noqa: E402
 from obs_r1.validator import validate_and_triage  # noqa: E402
-from obs_r1.zalo_intake import group_zalo_messages  # noqa: E402
-from obs_r1.zalo_poller import ZaloPollerConfig, ZaloWebPoller  # noqa: E402
+from obs_r1.zalo_intake import ZaloRawMessage, group_zalo_messages  # noqa: E402
 
 sys.path.insert(0, str(config.ROOT / "adapter"))
 from r1_adapter import Assembled, _upsert, parse_qty  # noqa: E402
@@ -32,27 +35,44 @@ ACTOR = "bot:R1"
 TRUTH = config.ROOT / "mock" / "data" / "truth"
 
 
-def extract(item, src_name: str | None) -> R1PageResult:
+def read_inbox(inbox: Path) -> list[ZaloRawMessage]:
+    """Đọc mọi file .json trong inbox. File hỏng / ảnh thiếu -> bỏ qua và in cảnh báo (không làm hỏng cả lượt)."""
+    msgs = []
+    for f in sorted(inbox.glob("*.json")):
+        try:
+            d = json.loads(f.read_text(encoding="utf-8"))
+            imgs = [str((inbox / n).resolve()) for n in d.get("images") or []]
+            missing = [i for i in imgs if not Path(i).exists()]
+            if missing:
+                print(f"  ! {f.name}: thiếu ảnh {missing} -> bỏ qua, lượt sau thử lại")
+                continue
+            msgs.append(ZaloRawMessage(message_id=d["id"], sender_id=d["sender_id"], sender_name=d.get("sender_name"),
+                                       timestamp=datetime.fromisoformat(d["ts"]), text=d.get("text"),
+                                       image_paths=imgs))
+        except Exception as e:  # noqa: BLE001
+            print(f"  ! {f.name}: không đọc được ({e}) -> bỏ qua")
+    return msgs
+
+
+def truth_file(image_path: str) -> Path:
+    """Đáp án mock theo tên ảnh; nếu ảnh bị đổi tên thì tìm theo hash."""
+    by_name = TRUTH / f"{Path(image_path).name}.json"
+    if by_name.exists():
+        return by_name
+    sha = hashlib.sha256(Path(image_path).read_bytes()).hexdigest()
+    idx = json.loads((TRUTH / "index.json").read_text(encoding="utf-8"))
+    return TRUTH / f"{idx[sha]}.json"
+
+
+def extract(item) -> R1PageResult:
+    mid = f"{item.message_id}#{item.album_index}"
     if config.EXTRACTOR == "mock":
-        name = src_name or Path(item.image_path).name
-        raw = PhieuExtractionRaw.model_validate_json((TRUTH / f"{name}.json").read_text(encoding="utf-8"))
-        return validate_and_triage(
-            raw=raw,
-            source_file=item.image_path,
-            provider="mock",
-            model="truth-json",
-            zalo_caption=item.caption,
-            zalo_message_id=f"{item.message_id}#{item.album_index}",
-            received_at=item.timestamp,
-        )
+        raw = PhieuExtractionRaw.model_validate_json(truth_file(item.image_path).read_text(encoding="utf-8"))
+        return validate_and_triage(raw=raw, source_file=item.image_path, provider="mock", model="truth-json",
+                                   zalo_caption=item.caption, zalo_message_id=mid, received_at=item.timestamp)
     from obs_r1.extractor import PhieuVLMExtractor
 
-    return PhieuVLMExtractor().process(
-        item.image_path,
-        item.caption,
-        zalo_message_id=f"{item.message_id}#{item.album_index}",
-        received_at=item.timestamp,
-    )
+    return PhieuVLMExtractor().process(item.image_path, item.caption, zalo_message_id=mid, received_at=item.timestamp)
 
 
 def page_status(p: R1PageResult) -> str:
@@ -64,8 +84,6 @@ def page_status(p: R1PageResult) -> str:
 
 
 def save_page(cur, item, page: R1PageResult) -> int | None:
-    import hashlib
-
     sha = hashlib.sha256(Path(item.image_path).read_bytes()).hexdigest()
     cur.execute(
         """INSERT INTO zalo_messages (zalo_msg_id, posted_at, sender, caption, image_path, image_sha256)
@@ -168,55 +186,32 @@ def sync_phieu(cur) -> list[dict]:
 
 
 def run() -> dict:
+    inbox = config.INBOX
+    if not inbox.exists():
+        print(f"Inbox chưa có: {inbox} (chạy python mock/generate.py hoặc tạo đơn test ở /mock/new)")
+        return {"messages": 0, "images": 0, "phieu": []}
+    msgs = read_inbox(inbox)
+    # Gom TẤT CẢ tin mỗi lượt (để caption gửi riêng vẫn ghép được), rồi chỉ đọc ảnh chưa có trong DB
+    items = group_zalo_messages(msgs)
     with connect() as conn, conn.cursor() as cur:
-        cur.execute("SELECT zalo_msg_id FROM zalo_messages WHERE zalo_msg_id IS NOT NULL")
-        seen = {r["zalo_msg_id"].split("#")[0] for r in cur.fetchall()}
-    qr_alert = {}
-
-    async def on_qr(path):
-        qr_alert["path"] = str(path)
-
-    cfg = ZaloPollerConfig(
-        user_data_dir=config.DATA_DIR / "zalo_profile",
-        download_dir=config.DATA_DIR / "zalo",
-        state_db_path=config.DATA_DIR / "r1_state.db",
-        zalo_url=config.ZALO_URL,
-        headless=config.HEADLESS,
-    )
-    poller = ZaloWebPoller(
-        cfg,
-        state_store=SQLiteStateStore(cfg.state_db_path),
-        on_qr_expired=on_qr,
-        seen_message_ids=seen,
-    )
-    msgs = asyncio.run(poller.poll_once())
-
-    with connect() as conn, conn.cursor() as cur:
-        if qr_alert:
-            today = datetime.now().strftime("%Y%m%d")
-            mailer.send(
-                cur,
-                key=f"zalo_qr:{today}",
-                kind="alert",
-                to=mailer.ACCOUNTANT,
-                subject="[OBS bot] Zalo Web cần quét lại mã QR",
-                body="Phiên Zalo Web đã hết hạn. Mở máy chạy bot và quét lại QR (ảnh đính kèm).",
-                attachment=qr_alert["path"],
-                actor=ACTOR,
-            )
-            print("Zalo: cần quét lại QR -> đã báo kế toán")
-            return {"qr_required": True}
-
-        items = group_zalo_messages(msgs)
-        n_new = 0
+        cur.execute("SELECT zalo_msg_id, image_sha256 FROM zalo_messages")
+        rows = cur.fetchall()
+        seen_ids = {r["zalo_msg_id"] for r in rows}
+        seen_sha = {r["image_sha256"] for r in rows}
+        n_new = n_dup = 0
         for it in items:
-            src_name = poller.image_source_names.get(it.image_path)
-            page = extract(it, src_name)
+            if f"{it.message_id}#{it.album_index}" in seen_ids:
+                continue
+            if hashlib.sha256(Path(it.image_path).read_bytes()).hexdigest() in seen_sha:
+                n_dup += 1  # cùng 1 ảnh gửi lại -> không đọc lại, không tốn API
+                continue
+            page = extract(it)
             if save_page(cur, it, page):
                 n_new += 1
-                print(f"  {page.zalo_message_id:8} caption={it.caption!s:12} -> {page.status.value}")
-        audit(cur, ACTOR, "zalo_poll", "zalo", None, {"messages": len(msgs), "images": n_new})
+                print(f"  {page.zalo_message_id:8} {Path(it.image_path).name:16} caption={it.caption!s:12} -> {page.status.value}")
+        audit(cur, ACTOR, "inbox_scan", "inbox", None, {"messages": len(msgs), "images": n_new, "dup_images": n_dup})
         log = sync_phieu(cur)
+    print(f"Inbox {inbox}: {len(msgs)} tin, {n_new} ảnh mới" + (f", {n_dup} ảnh trùng bỏ qua" if n_dup else ""))
     for l in log:
         print("  phiếu", json.dumps(l, ensure_ascii=False))
     return {"messages": len(msgs), "images": n_new, "phieu": log}

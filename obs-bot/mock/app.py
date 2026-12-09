@@ -1,8 +1,10 @@
-"""3 hệ thống GIẢ LẬP chạy trên 1 web server (để Playwright có trang web thật mà điều khiển):
+"""2 hệ thống GIẢ LẬP chạy trên 1 web server (để Playwright có trang web thật mà điều khiển):
 
-  /zalo/     Zalo Web: đăng nhập QR giả, ô tìm kiếm, nhóm "OBS Giao Hàng", tin nhắn ảnh + caption
   /amis/     AMIS: đăng nhập, danh sách đơn hàng, sửa số lượng, nút "Xuất hoá đơn"
   /portal/   Portal FreshMart+: đăng nhập, danh sách PO, chi tiết PO
+  /mock/new  Form tạo đơn test bằng tay (PO + đơn AMIS + ảnh phiếu thả vào inbox)
+
+Không có Zalo: ảnh phiếu nằm trong thư mục mock/data/inbox/ (xem mock/generate.py).
 
 Chạy:  python mock/app.py      (mặc định http://127.0.0.1:5001)
 Tài khoản giả: demo / demo. Dữ liệu nằm ở mock/data/mock.db (tạo bằng mock/generate.py).
@@ -19,12 +21,14 @@ from datetime import datetime
 from functools import wraps
 from pathlib import Path
 
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from flask import Flask, abort, g, redirect, render_template_string, request, send_from_directory, url_for
 
 DATA = Path(os.environ.get("MOCK_DATA", Path(__file__).resolve().parent / "data"))
 app = Flask(__name__)
 app.secret_key = "mock-only"
-ZALO_SESSION_HOURS = float(os.environ.get("ZALO_SESSION_HOURS", "8"))
 
 BASE = """<!doctype html><html lang="vi"><head><meta charset="utf-8"><title>{{title}}</title>
 <style>body{font-family:system-ui,sans-serif;margin:24px;color:#222}table{border-collapse:collapse}
@@ -75,46 +79,6 @@ def do_login(cookie, system, color, home):
             return r
         return login_form(system, color, request.path, "Sai tài khoản")
     return login_form(system, color, request.path)
-
-
-# ======================= ZALO =======================
-# DOM cố ý khớp selector trong ZaloWebPoller của repo R1 (div.qrcode, input#contact-search-input, div[data-id])
-
-@app.route("/zalo/")
-def zalo_home():
-    ts = request.cookies.get("zalo_login_at")
-    if not ts or (datetime.now() - datetime.fromisoformat(ts)).total_seconds() > ZALO_SESSION_HOURS * 3600:
-        return page("Zalo Web (giả lập)", "#0068ff", "Zalo", """
-          <h2>Đăng nhập với mã QR</h2><div class="qrcode" style="width:180px;height:180px;background:
-          repeating-linear-gradient(45deg,#000 0 8px,#fff 8px 16px)"></div>
-          <p>Ngoài đời: mở app Zalo trên điện thoại để quét. Ở đây: bấm nút dưới (giả lập người quét).</p>
-          <form method="post" action="/zalo/scan"><button id="simulate-scan">Giả lập quét QR</button></form>""")
-    rows = db().execute("SELECT * FROM zalo_msgs ORDER BY ts").fetchall()
-    msgs = []
-    for m in rows:
-        imgs = "".join(f'<img src="/zalo/img/{f}" width="360" style="display:block;margin:4px 0">'
-                       for f in json.loads(m["images"]))
-        text = f'<div class="text">{m["text"]}</div>' if m["text"] else ""
-        msgs.append(f'<div class="row"><small class="meta">{m["sender_name"]} · {m["ts"][11:16]}</small>'
-                    f'<div class="chat-item" data-id="{m["id"]}" data-sender-id="{m["sender_id"]}" '
-                    f'data-time="{m["ts"]}+07:00">{imgs}{text}</div></div><hr>')
-    return page("Zalo Web (giả lập)", "#0068ff", "Zalo", f"""
-      <input id="contact-search-input" placeholder="Tìm kiếm" oninput="document.getElementById('c').style.display='block'">
-      <div id="c" style="display:none"><p class="contact" style="cursor:pointer"
-        onclick="document.getElementById('chat').style.display='block'">OBS Giao Hàng</p></div>
-      <div id="chat" style="display:none"><h3>Nhóm: OBS Giao Hàng</h3>{''.join(msgs)}</div>""")
-
-
-@app.post("/zalo/scan")
-def zalo_scan():
-    r = redirect("/zalo/")
-    r.set_cookie("zalo_login_at", datetime.now().isoformat(), max_age=30 * 86400)
-    return r
-
-
-@app.route("/zalo/img/<path:name>")
-def zalo_img(name):
-    return send_from_directory(DATA / "zalo_img", name)
 
 
 # ======================= PORTAL FRESHMART+ =======================
@@ -214,10 +178,116 @@ def amis_issue(order_no):
     return redirect(f"/amis/order/{order_no}")
 
 
+# ======================= TẠO ĐƠN TEST BẰNG TAY =======================
+# 1 form = 1 tình huống: PO trên portal + đơn AMIS + (tuỳ chọn) ảnh phiếu thả vào inbox.
+# Cố ý cho nhập lệch (số lượng, đơn giá, thiếu dấu, ảnh mờ, caption tách rời) để xem bot phản ứng.
+from datetime import timedelta  # noqa: E402
+
+import generate as G  # noqa: E402  (mock/generate.py: vẽ ảnh phiếu + "đáp án")
+
+NEW_FORM = """<h2>Tạo đơn test</h2>
+<p>Điền số lượng / đơn giá cho từng nguồn. Để 0 ở cột nào = mặt hàng đó không có ở nguồn đó.
+Xong thì sang dashboard bấm <b>▶ R1 · đọc ảnh phiếu</b>, <b>▶ Đọc AMIS + portal</b>, <b>▶ R2</b>.</p>
+<form method="post">
+<p>Cửa hàng <select name="store">{stores}</select> &nbsp; Số PO <input name="po_no" value="{po}" size="12">
+&nbsp; Tài xế <select name="sender"><option value="u1">Tài xế Hùng</option><option value="u2">Tài xế Nam</option></select></p>
+<table><tr><th>Mã hàng</th><th>Tên</th><th>SL trên PO</th><th>Giá PO</th><th>SL trên AMIS</th><th>Giá AMIS</th><th>SL thực nhận (phiếu)</th></tr>
+{rows}</table>
+<p><b>Dấu trên phiếu</b>: <label><input type="radio" name="seal" value="full" checked> Có dấu + chữ ký</label>
+<label><input type="radio" name="seal" value="nosign"> Có dấu, thiếu chữ ký</label>
+<label><input type="radio" name="seal" value="none"> Không có dấu</label></p>
+<p><b>Gửi ảnh phiếu</b>: <label><input type="radio" name="send" value="inline" checked> Ảnh kèm caption</label>
+<label><input type="radio" name="send" value="separate"> Caption gửi riêng 30 giây sau</label>
+<label><input type="radio" name="send" value="nocaption"> Không caption</label>
+<label><input type="radio" name="send" value="wrongcap"> Caption sai cửa hàng</label>
+<label><input type="radio" name="send" value="no"> Chưa gửi (chỉ tạo PO + đơn AMIS)</label></p>
+<p><label><input type="checkbox" name="blurry"> Ảnh bị mờ (bot phải dừng lại hỏi)</label>
+&nbsp; <label>Chia phiếu thành <input type="number" name="pages" value="1" min="1" max="3" style="width:50px"> trang (dấu ở trang cuối)</label></p>
+<button id="create">Tạo</button></form>
+<h3>Đơn test đã tạo</h3><ul>{done}</ul>"""
+
+
+@app.route("/mock/new", methods=["GET", "POST"])
+def mock_new():
+    con = db()
+    if request.method == "GET":
+        n = con.execute("SELECT count(*) FROM portal_pos").fetchone()[0]
+        stores = "".join(f'<option value="{c}">{v[0]}</option>' for c, v in G.STORES.items())
+        rows = "".join(
+            f'<tr><td>{c}</td><td>{v[1]}</td><td><input type="number" step="any" name="po_qty_{c}" value="0"></td>'
+            f'<td><input type="number" name="po_price_{c}" value="{v[3]}"></td>'
+            f'<td><input type="number" step="any" name="amis_qty_{c}" value="0"></td>'
+            f'<td><input type="number" name="amis_price_{c}" value="{v[3]}"></td>'
+            f'<td><input type="number" step="any" name="phieu_qty_{c}" value="0"></td></tr>' for c, v in G.ITEMS.items())
+        done = "".join(f'<li>PO {r["po_no"]} · cửa hàng {r["store_code"]}</li>' for r in
+                       con.execute("SELECT * FROM portal_pos WHERE status='Test tay' ORDER BY po_no DESC").fetchall())
+        return page("Tạo đơn test (giả lập)", "#7c3aed", "Tạo đơn test",
+                    NEW_FORM.format(stores=stores, po=f"42040091{n + 1:02d}", rows=rows, done=done or "<li>(chưa có)</li>"))
+
+    f = request.form
+    store, po = f["store"], f["po_no"].strip()
+    if con.execute("SELECT 1 FROM portal_pos WHERE po_no=?", (po,)).fetchone():
+        return page("Tạo đơn test (giả lập)", "#7c3aed", "Lỗi", f"<p>PO {po} đã có. <a href='/mock/new'>Quay lại</a></p>")
+    val = lambda k: float(f.get(k) or 0)  # noqa: E731
+    codes = [c for c in G.ITEMS if val(f"po_qty_{c}") or val(f"amis_qty_{c}") or val(f"phieu_qty_{c}")]
+    if not codes:
+        return page("Tạo đơn test (giả lập)", "#7c3aed", "Lỗi", "<p>Chưa nhập mặt hàng nào. <a href='/mock/new'>Quay lại</a></p>")
+    n_order = con.execute("SELECT count(*) FROM amis_orders").fetchone()[0] + 1
+    order_no = f"DH{n_order:05d}"
+    con.execute("INSERT INTO portal_pos VALUES (?,?,?,?)", (po, store, G.PO_DATE, "Test tay"))
+    con.execute("INSERT INTO amis_orders (order_no, customer, customer_email, store_code, po_no, order_date) VALUES (?,?,?,?,?,?)",
+                (order_no, G.CLIENT[1], G.CLIENT[2], store, po, G.PO_DATE))
+    for c in codes:
+        sku, name = G.ITEMS[c][0], G.ITEMS[c][1]
+        if val(f"po_qty_{c}"):
+            con.execute("INSERT INTO portal_lines VALUES (?,?,?,?,?)", (po, c, name, val(f"po_qty_{c}"), val(f"po_price_{c}")))
+        if val(f"amis_qty_{c}"):
+            con.execute("INSERT INTO amis_lines VALUES (?,?,?,?,?)", (order_no, sku, name, val(f"amis_qty_{c}"), val(f"amis_price_{c}")))
+
+    info = [f"PO <b>{po}</b> trên portal, đơn AMIS <b>{order_no}</b>."]
+    recv = {c: val(f"phieu_qty_{c}") for c in codes if val(f"phieu_qty_{c}")}
+    if f["send"] != "no" and recv:
+        mid = G.next_msg_id("t")
+        so_phieu = f"52099{int(mid[1:]):05d}"
+        seal = {"full": {"signature": True}, "nosign": {"signature": False}, "none": None}[f["seal"]]
+        blurry = bool(f.get("blurry"))
+        n_pages = max(1, min(3, int(f.get("pages") or 1), len(recv)))
+        rc = list(recv)
+        chunks = [rc[i::n_pages] for i in range(n_pages)]
+        files = []
+        for p_i, part in enumerate(chunks, start=1):
+            fname = f"T{po}_p{p_i}.png"
+            G.render_phieu(so_phieu, po, store, part, recv, p_i, n_pages, seal if p_i == n_pages else None, blurry) \
+                .save(G.INBOX / fname)
+            (G.DATA / "truth" / f"{fname}.json").write_text(json.dumps(
+                G.truth_for(so_phieu, po, store, part, recv, p_i, n_pages, seal, blurry), ensure_ascii=False), encoding="utf-8")
+            files.append(fname)
+        G.write_truth_index()
+        caption = {"inline": f"{store}-10/12", "wrongcap": "8499-10/12"}.get(f["send"])
+        now = datetime.now().replace(microsecond=0)
+        G.write_inbox_msg(mid, f["sender"], now, caption, files)
+        if f["send"] == "separate":
+            G.write_inbox_msg(G.next_msg_id("t"), f["sender"], now + timedelta(seconds=30), f"{store}-10/12", [])
+        info.append(f"Đã thả {len(files)} ảnh phiếu <b>{so_phieu}</b> vào inbox "
+                    f"({'mờ, ' if blurry else ''}dấu: {f['seal']}, caption: {f['send']}).")
+    con.commit()
+    imgs = "".join(f'<img src="/mock/img/{x}" width="420" style="margin:6px;border:1px solid #ccc">'
+                   for x in (files if f["send"] != "no" and recv else []))
+    return page("Tạo đơn test (giả lập)", "#7c3aed", "Đã tạo", f"""<h2>Đã tạo</h2><p>{'<br>'.join(info)}</p>{imgs}
+      <p>Tiếp theo: mở <a href="http://127.0.0.1:5050">dashboard</a> → bấm ▶ R1 · đọc ảnh phiếu → ▶ Đọc AMIS + portal → ▶ R2.</p>
+      <p><a href="/mock/new">＋ Tạo đơn khác</a></p>""")
+
+
+@app.route("/mock/img/<path:name>")
+def mock_img(name):
+    return send_from_directory(G.INBOX, name)
+
+
 @app.route("/")
 def index():
-    return page("Hệ thống giả lập", "#555", "Mock", """<ul><li><a href="/zalo/">Zalo Web</a></li>
-      <li><a href="/amis/orders">AMIS</a></li><li><a href="/portal/pos">Portal FreshMart+</a></li></ul>""")
+    return page("Hệ thống giả lập", "#555", "Mock", """<ul>
+      <li><a href="/amis/orders">AMIS</a></li><li><a href="/portal/pos">Portal FreshMart+</a></li>
+      <li><a href="/mock/new"><b>＋ Tạo đơn test bằng tay</b></a></li></ul>""")
 
 
 if __name__ == "__main__":
