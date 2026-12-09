@@ -1,0 +1,47 @@
+# R2 — luật đối chiếu. Các dòng ghi "Minh chốt" đã xác nhận; còn lại là giả định.
+# Đổi file này là đổi hành vi bot, không cần sửa code.
+
+[quantity]
+# Nguồn nào đúng khi số lượng lệch:
+#   "hold"     = KHÔNG tự sửa; lệch là báo ops kiểm tra  (Minh chốt 2026-12-09)
+#   "phieu"    = tính tiền theo số thực nhận trên phiếu đã đóng dấu (hàng tươi cân ký, thường lệch nhẹ)
+#   "majority" = chỉ tự sửa khi 2/3 nguồn khớp nhau; còn lại HOLD
+truth = "hold"
+
+# Coi là "khớp" nếu lệch không quá (lấy cái lớn hơn trong 2 ngưỡng):
+tolerance_pct = 0.0          # % so với số trên PO
+tolerance_abs = 0.0          # Minh chốt: 0. Đơn vị hàng (kg, khay...)
+
+# Thực nhận nhiều hơn PO quá ngưỡng trên -> luôn HOLD (không tự tính tiền phần dư)
+hold_if_received_gt_ordered = true
+
+# Thực nhận ít hơn PO quá X% -> HOLD (có thể là giao thiếu / giao nhiều đợt, cần người xem)
+hold_if_short_pct = 0.0     # Minh chốt: thiếu bất kỳ là phải hỏi
+
+# Dòng có trên PO nhưng không có trên phiếu: true = coi như giao 0 (vẫn HOLD nếu vượt hold_if_short_pct)
+missing_on_phieu_means_zero = false
+
+[price]
+# Đơn giá AMIS vs đơn giá PO portal. "hold" = lệch là HOLD, không đoán; "portal" / "amis" = tin nguồn đó
+truth = "hold"               # Minh chốt: lệch giá là dừng hỏi
+tolerance_abs = 0.0          # VND / đơn vị
+
+[header]
+# Ngày trên phiếu được phép trễ hơn ngày PO tối đa bao nhiêu ngày
+max_days_po_to_delivery = 7
+# true = phiếu chưa có dấu "ĐÃ NHẬN HÀNG" thì chưa xuất hoá đơn (quy trình hiện tại: vẫn xuất, chỉ không gửi phiếu)
+block_invoice_without_seal = false
+
+[auto_correct]
+# Bật = bot được đề xuất sửa đơn AMIS khi "giá trị đúng đã rõ". Vẫn qua hàng duyệt ở giai đoạn đầu.
+enabled = true
+# Tổng tiền thay đổi do sửa vượt mức này -> HOLD thay vì tự sửa
+max_amount_change_vnd = 2_000_000   # Minh OK
+
+[actions]
+# Giai đoạn đầu: mọi hành động không rút lại được đều cần người duyệt
+require_approval = true
+# Chỉ gửi phiếu PDF cho FreshMart+ khi PO đã MATCH/AUTO_CORRECT
+phieu_email_requires_match = true
+# Email kế toán OBS nhận cảnh báo FLAG (thiếu dấu) và HOLD (Minh chốt: email của accountant). ĐIỀN ĐỊA CHỈ THẬT.
+obs_alert_email = ""
