@@ -41,6 +41,11 @@ Mỗi lần tài xế "gửi" = 1 file `.json` + các ảnh nó nhắc tới, c�
 - `images` nhiều ảnh = album (cả album dùng chung caption). `images` rỗng + `text` = caption gửi riêng (ghép trong ±2 phút, cùng người gửi).
 - Muốn thử ảnh của mình: chép ảnh vào inbox, viết 1 file .json như trên, đặt `EXTRACTOR=r1` (gọi LLM thật của repo R1).
 - Chạy lại R1 bao nhiêu lần cũng được: ảnh đã đọc (theo id tin hoặc hash ảnh) bị bỏ qua.
+- **Gửi ảnh test vào Zalo thật** (chỉ để test; sau này người thật gửi): ở form `/mock/new` chọn "Zalo Web thật, nhóm test",
+  hoặc chạy `python -m bot.zalo_send --group "OBS Test" --caption "8412-10/12" anh1.png anh2.png`.
+  Bot nối vào Chrome đang mở qua CDP (`--remote-debugging-port=9222`), không có thì tự mở Chromium với profile `../.zalo_profile`
+  (lần đầu quét QR). Chỉ gửi vào nhóm có tên ĐÚNG như đã nhập; không thấy thì dừng, không đoán. Caption gửi thành tin chữ ngay sau ảnh.
+  Lỗi -> `data/zalo_send_error.png` + `data/zalo_send_dom.html`.
 - Playwright vẫn dùng cho AMIS (đọc đơn, sửa số lượng, xuất hoá đơn) và portal FreshMart+ (đọc PO).
 
 ## Dashboard (`dashboard/app.py`, cổng 5050)

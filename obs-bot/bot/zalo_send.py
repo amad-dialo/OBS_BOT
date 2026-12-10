@@ -1,0 +1,193 @@
+"""Gửi ảnh phiếu (vẽ bằng mock/generate.py) VÀO Zalo Web THẬT, để thử cả luồng Zalo -> poller -> inbox -> R1.
+
+Chỉ dùng cho NHÓM TEST (mặc định "OBS Test"), không bao giờ gửi vào nhóm thật với khách.
+
+Cách nối vào Zalo (giống scripts/run_zalo_live.py của repo R1):
+  1. --cdp-url http://127.0.0.1:9222  -> dùng Chrome Minh ĐANG MỞ (mở Chrome với --remote-debugging-port=9222)
+  2. nếu không nối được CDP           -> tự mở Chromium với profile đã lưu (../.zalo_profile), lần đầu quét QR
+
+Zalo Web không cho kèm caption vào ảnh như app điện thoại -> bot gửi ẢNH trước, rồi gửi CAPTION thành 1 tin chữ
+ngay sau (cùng người gửi, cách vài giây). R1 (group_zalo_messages) tự ghép caption gửi riêng trong ±120 giây.
+
+Chạy tay:
+  python -m bot.zalo_send --group "OBS Test" --caption "8412-10/12" mock/data/outgoing/T4204009150_p1.png
+Lỗi -> chụp màn hình data/zalo_send_error.png + DOM data/zalo_send_dom.html để gửi lại cho Claude sửa selector.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import sys
+import urllib.request
+from pathlib import Path
+
+from bot import config
+
+GROUP = "OBS Test"
+CDP = "http://127.0.0.1:9222"
+ZALO_URL = os.environ.get("ZALO_URL", "https://chat.zalo.me/")
+PROFILE = config.ROOT.parent / ".zalo_profile"   # cùng profile với poller R1 -> quét QR 1 lần dùng chung
+
+SEARCH = ("input#contact-search-input, input[placeholder*='Tìm kiếm'], input[placeholder*='Tìm'], "
+          "input[placeholder*='Search']")
+CHAT_INPUT = "#richInput, div#chatInput [contenteditable='true'], div[contenteditable='true'][id*='input' i], " \
+             "footer div[contenteditable='true'], div[contenteditable='true']"
+SENT_PHOTO = ".photo-message-v2, .img-msg-v2, img.zimg-el"
+
+
+def cdp_alive(url: str) -> bool:
+    try:
+        urllib.request.urlopen(url.rstrip("/") + "/json/version", timeout=2)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def open_group(page, group: str) -> None:
+    """Mở đúng nhóm theo TÊN CHÍNH XÁC. Không tìm thấy -> dừng (không đoán, tránh gửi nhầm nhóm)."""
+    try:  # Đang đứng sẵn trong nhóm?
+        header = page.locator("header, #header, .header-title").first
+        if await header.count() and group in await header.inner_text(timeout=1500) \
+                and await page.locator("#messageViewContainer").first.is_visible(timeout=800):
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    box = page.locator(SEARCH).first
+    await box.click(timeout=15000)
+    await box.fill(group)
+    await page.wait_for_timeout(1800)
+    for sel in (f"div[id^='group-item-']:has-text('{group}')", f"div.conv-item:has-text('{group}')",
+                f"p.contact:text-is('{group}')", f"text='{group}'"):
+        loc = page.locator(sel).first
+        try:
+            if await loc.is_visible(timeout=2500):
+                await loc.click(timeout=5000)
+                await page.wait_for_timeout(2500)
+                header = page.locator("header, #header, .header-title").first
+                if await header.count() and group not in await header.inner_text(timeout=3000):
+                    raise RuntimeError(f"Mở nhầm hội thoại (tiêu đề không có {group!r}) -> dừng, không gửi.")
+                return
+        except RuntimeError:
+            raise
+        except Exception:  # noqa: BLE001
+            continue
+    raise RuntimeError(f"Không thấy nhóm {group!r} trong Zalo. Tạo nhóm test tên đúng như vậy rồi chạy lại.")
+
+
+async def send_images(page, files: list[Path]) -> None:
+    before = await page.locator(SENT_PHOTO).count()
+    inputs = page.locator("input[type='file']")
+    n = await inputs.count()
+    target = None
+    for i in range(n):  # ưu tiên ô chọn ẢNH (accept có image), tránh ô gửi file thường
+        acc = (await inputs.nth(i).get_attribute("accept")) or ""
+        if "image" in acc:
+            target = inputs.nth(i)
+            break
+    if target is None and n:
+        target = inputs.first
+    if target is None:
+        raise RuntimeError("Không thấy ô chọn ảnh (input[type=file]) trong khung chat.")
+    await target.set_input_files([str(f) for f in files])
+    # Một số bản Zalo hiện hộp xem trước có nút Gửi
+    for sel in ("button:has-text('Gửi')", "div[role='button']:has-text('Gửi')", "button:has-text('Send')"):
+        btn = page.locator(sel).last
+        try:
+            if await btn.is_visible(timeout=1500):
+                await btn.click()
+                break
+        except Exception:  # noqa: BLE001
+            pass
+    # Chờ ảnh hiện trong khung chat (tải lên xong)
+    for _ in range(60):
+        if await page.locator(SENT_PHOTO).count() > before:
+            await page.wait_for_timeout(1500)
+            return
+        await page.wait_for_timeout(500)
+    print("  ! Không xác nhận được ảnh đã lên (có thể vẫn đang tải). Kiểm tra trong Zalo.")
+
+
+async def send_text(page, text: str) -> None:
+    box = page.locator(CHAT_INPUT).first
+    await box.click(timeout=10000)
+    await page.keyboard.type(text, delay=20)
+    await page.keyboard.press("Enter")
+    await page.wait_for_timeout(1200)
+
+
+async def _run(files: list[Path], caption: str | None, group: str, cdp_url: str, wait_login: int) -> None:
+    from playwright.async_api import async_playwright
+
+    async with async_playwright() as p:
+        own = None
+        if cdp_alive(cdp_url):
+            browser = await p.chromium.connect_over_cdp(cdp_url)
+            ctx = browser.contexts[0]
+            page = next((pg for pg in ctx.pages if "zalo.me" in (pg.url or "")), None)
+            if page is None:
+                page = own = await ctx.new_page()
+                await page.goto(ZALO_URL, wait_until="domcontentloaded")
+            print(f"Nối vào Chrome đang mở ({cdp_url}).")
+        else:
+            PROFILE.mkdir(parents=True, exist_ok=True)
+            ctx = await p.chromium.launch_persistent_context(str(PROFILE), headless=os.environ.get("ZALO_HEADLESS") == "1")
+            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            await page.goto(ZALO_URL, wait_until="domcontentloaded")
+            print(f"Không có Chrome CDP ở {cdp_url} -> mở Chromium riêng (profile {PROFILE}).")
+        try:
+            await page.bring_to_front()
+            try:
+                await page.wait_for_selector(SEARCH, timeout=45000)
+            except Exception:  # noqa: BLE001
+                print(f"Zalo chưa đăng nhập: quét mã QR trong cửa sổ trình duyệt (chờ tối đa {wait_login} giây)...")
+                await page.wait_for_selector(SEARCH, timeout=wait_login * 1000)
+            await open_group(page, group)
+            await send_images(page, files)
+            print(f"  ✓ Đã gửi {len(files)} ảnh vào nhóm {group!r}")
+            if caption:
+                await send_text(page, caption)
+                print(f"  ✓ Đã gửi caption {caption!r}")
+        except Exception:
+            out = config.DATA_DIR
+            out.mkdir(parents=True, exist_ok=True)
+            try:
+                await page.screenshot(path=str(out / "zalo_send_error.png"))
+                (out / "zalo_send_dom.html").write_text(await page.content(), encoding="utf-8")
+                print(f"  ! Lỗi. Đã lưu {out / 'zalo_send_error.png'} và {out / 'zalo_send_dom.html'}")
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        finally:
+            if own is not None:
+                await own.close()
+            elif not cdp_alive(cdp_url):
+                await ctx.close()
+
+
+def send(files: list[Path], caption: str | None = None, group: str = GROUP, cdp_url: str = CDP,
+         wait_login: int = 180) -> None:
+    missing = [str(f) for f in files if not Path(f).exists()]
+    if missing:
+        raise FileNotFoundError(f"Không thấy ảnh: {missing}")
+    asyncio.run(_run([Path(f).resolve() for f in files], caption, group, cdp_url, wait_login))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Gửi ảnh phiếu test vào nhóm Zalo test")
+    ap.add_argument("files", nargs="+", type=Path)
+    ap.add_argument("--caption", default=None, help="vd 8412-10/12 (gửi thành tin chữ ngay sau ảnh)")
+    ap.add_argument("--group", default=GROUP, help=f"tên nhóm Zalo test (mặc định {GROUP!r})")
+    ap.add_argument("--cdp-url", default=CDP)
+    ap.add_argument("--wait-login", type=int, default=180)
+    a = ap.parse_args()
+    try:
+        send(a.files, a.caption, a.group, a.cdp_url, a.wait_login)
+    except Exception as e:  # noqa: BLE001
+        print(f"LỖI: {e}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
