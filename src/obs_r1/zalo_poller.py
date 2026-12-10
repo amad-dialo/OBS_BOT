@@ -564,7 +564,8 @@ class ZaloWebPoller:
             mv_loc = page.locator("#messageViewContainer").first
             if await header_loc.count() > 0 and await mv_loc.is_visible(timeout=800):
                 header_txt = await header_loc.inner_text()
-                if self.config.group_name in header_txt:
+                norm = lambda s: " ".join((s or "").replace("\xa0", " ").split())
+                if norm(self.config.group_name) in norm(header_txt):
                     already_in_group = True
         except Exception:
             already_in_group = False

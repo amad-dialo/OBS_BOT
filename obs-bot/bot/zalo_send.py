@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import mimetypes
 import os
 import sys
 import urllib.request
@@ -47,12 +49,31 @@ def cdp_alive(url: str) -> bool:
         return False
 
 
+def _norm_ws(s: str | None) -> str:
+    return " ".join((s or "").replace("\xa0", " ").split())
+
+
+async def _is_group_open(page, group: str) -> bool:
+    target = _norm_ws(group)
+    try:
+        header = page.locator("header, #header, .header-title").first
+        if await header.count() and target in _norm_ws(await header.inner_text(timeout=2000)):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        trailer = await page.locator("#richInput").first.get_attribute("data-trailer")
+        if target in _norm_ws(trailer):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
 async def open_group(page, group: str) -> None:
     """Mở đúng nhóm theo TÊN CHÍNH XÁC. Không tìm thấy -> dừng (không đoán, tránh gửi nhầm nhóm)."""
     try:  # Đang đứng sẵn trong nhóm?
-        header = page.locator("header, #header, .header-title").first
-        if await header.count() and group in await header.inner_text(timeout=1500) \
-                and await page.locator("#messageViewContainer").first.is_visible(timeout=800):
+        if await _is_group_open(page, group) and await page.locator("#messageViewContainer").first.is_visible(timeout=800):
             return
     except Exception:  # noqa: BLE001
         pass
@@ -67,8 +88,7 @@ async def open_group(page, group: str) -> None:
             if await loc.is_visible(timeout=2500):
                 await loc.click(timeout=5000)
                 await page.wait_for_timeout(2500)
-                header = page.locator("header, #header, .header-title").first
-                if await header.count() and group not in await header.inner_text(timeout=3000):
+                if not await _is_group_open(page, group):
                     raise RuntimeError(f"Mở nhầm hội thoại (tiêu đề không có {group!r}) -> dừng, không gửi.")
                 return
         except RuntimeError:
@@ -78,33 +98,121 @@ async def open_group(page, group: str) -> None:
     raise RuntimeError(f"Không thấy nhóm {group!r} trong Zalo. Tạo nhóm test tên đúng như vậy rồi chạy lại.")
 
 
-async def send_images(page, files: list[Path]) -> None:
-    before = await page.locator(SENT_PHOTO).count()
+async def _find_image_file_input(page):
     inputs = page.locator("input[type='file']")
     n = await inputs.count()
-    target = None
     for i in range(n):  # ưu tiên ô chọn ẢNH (accept có image), tránh ô gửi file thường
         acc = (await inputs.nth(i).get_attribute("accept")) or ""
         if "image" in acc:
-            target = inputs.nth(i)
-            break
-    if target is None and n:
-        target = inputs.first
-    if target is None:
-        raise RuntimeError("Không thấy ô chọn ảnh (input[type=file]) trong khung chat.")
-    await target.set_input_files([str(f) for f in files])
-    # Một số bản Zalo hiện hộp xem trước có nút Gửi
-    for sel in ("button:has-text('Gửi')", "div[role='button']:has-text('Gửi')", "button:has-text('Send')"):
+            return inputs.nth(i)
+    return inputs.first if n else None
+
+
+async def _paste_images_to_chat(page, files: list[Path]) -> None:
+    box = page.locator(CHAT_INPUT).first
+    await box.click(timeout=10000)
+    payload = [
+        {
+            "name": f.name,
+            "mime": mimetypes.guess_type(f.name)[0] or "image/png",
+            "b64": base64.b64encode(f.read_bytes()).decode("ascii"),
+        }
+        for f in files
+    ]
+    await page.evaluate(
+        """(items) => {
+            const box = document.querySelector('#richInput') ||
+                        document.querySelector("[contenteditable='true']");
+            if (!box) throw new Error('Missing #richInput for paste');
+            box.focus();
+            const dt = new DataTransfer();
+            for (const it of items) {
+                const raw = atob(it.b64);
+                const bytes = new Uint8Array(raw.length);
+                for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+                dt.items.add(new File([bytes], it.name, { type: it.mime }));
+            }
+            const ev = new ClipboardEvent('paste', {
+                bubbles: true,
+                cancelable: true,
+                clipboardData: dt,
+            });
+            box.dispatchEvent(ev);
+        }""",
+        payload,
+    )
+    await page.wait_for_timeout(800)
+
+
+async def send_images(page, files: list[Path]) -> None:
+    before_count = await page.locator(SENT_PHOTO).count()
+    bubbles = page.locator("div[id^='bb_msg_id_']")
+    before_last_id = await bubbles.last.get_attribute("id") if await bubbles.count() else None
+
+    file_strs = [str(f) for f in files]
+    target = await _find_image_file_input(page)
+    uploaded = False
+
+    if target is not None:
+        await target.set_input_files(file_strs)
+        uploaded = True
+    else:
+        photo_btn = page.locator(
+            "[icon='Photo_24_Line'], [data-translate-title='STR_SEND_PHOTO'], [title='Gửi hình ảnh']"
+        ).first
+        if await photo_btn.count() and await photo_btn.is_visible(timeout=3000):
+            try:
+                async with page.expect_file_chooser(timeout=5000) as fc_info:
+                    await photo_btn.click(timeout=5000)
+                fc = await fc_info.value
+                await fc.set_files(file_strs)
+                uploaded = True
+            except Exception:  # noqa: BLE001
+                target = await _find_image_file_input(page)
+                if target is not None:
+                    await target.set_input_files(file_strs)
+                    uploaded = True
+                else:
+                    for sub_sel in (":text-is('Chọn ảnh')", ":text-is('Chọn hình ảnh')"):
+                        sub = page.locator(sub_sel).first
+                        try:
+                            if await sub.is_visible(timeout=1200):
+                                async with page.expect_file_chooser(timeout=5000) as fc_info:
+                                    await sub.click(timeout=3000)
+                                fc = await fc_info.value
+                                await fc.set_files(file_strs)
+                                uploaded = True
+                                break
+                        except Exception:  # noqa: BLE001
+                            continue
+
+    if not uploaded:
+        await _paste_images_to_chat(page, files)
+
+    # Một số bản Zalo hiện hộp xem trước có nút Gửi (hoặc cần nhấn Enter sau khi dán)
+    sent_clicked = False
+    for sel in (
+        "button:has-text('Gửi')",
+        "div.z--btn--v2:has-text('Gửi')",
+        "div[role='button']:has-text('Gửi')",
+        "button:has-text('Send')",
+    ):
         btn = page.locator(sel).last
         try:
-            if await btn.is_visible(timeout=1500):
+            if await btn.is_visible(timeout=1200):
                 await btn.click()
+                sent_clicked = True
                 break
         except Exception:  # noqa: BLE001
             pass
+    if not sent_clicked and not uploaded:
+        await page.keyboard.press("Enter")
+
     # Chờ ảnh hiện trong khung chat (tải lên xong)
     for _ in range(60):
-        if await page.locator(SENT_PHOTO).count() > before:
+        cur_count = await page.locator(SENT_PHOTO).count()
+        cur_last_id = await bubbles.last.get_attribute("id") if await bubbles.count() else None
+        if cur_count > before_count or (cur_last_id and cur_last_id != before_last_id):
             await page.wait_for_timeout(1500)
             return
         await page.wait_for_timeout(500)
