@@ -21,6 +21,7 @@ from datetime import datetime
 from functools import wraps
 from pathlib import Path
 
+import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -201,6 +202,10 @@ Xong thì sang dashboard bấm <b>▶ R1 · đọc ảnh phiếu</b>, <b>▶ Đ�
 <label><input type="radio" name="send" value="nocaption"> Không caption</label>
 <label><input type="radio" name="send" value="wrongcap"> Caption sai cửa hàng</label>
 <label><input type="radio" name="send" value="no"> Chưa gửi (chỉ tạo PO + đơn AMIS)</label></p>
+<p><b>Gửi vào đâu</b>: <label><input type="radio" name="target" value="inbox" checked> Thư mục inbox (nhanh, không cần Zalo)</label>
+<label><input type="radio" name="target" value="zalo"> Zalo Web thật, nhóm test <input name="group" value="OBS Test" size="14"></label>
+<br><small>Zalo: bot (Playwright) gửi ảnh vào nhóm test bằng tài khoản Zalo đang đăng nhập, rồi gửi caption thành tin chữ ngay sau.
+Chỉ dùng để TEST; sau này người thật gửi. Poller R1 (scripts/run_zalo_live.py) sẽ đọc lại từ nhóm đó.</small></p>
 <p><label><input type="checkbox" name="blurry"> Ảnh bị mờ (bot phải dừng lại hỏi)</label>
 &nbsp; <label>Chia phiếu thành <input type="number" name="pages" value="1" min="1" max="3" style="width:50px"> trang (dấu ở trang cuối)</label></p>
 <button id="create">Tạo</button></form>
@@ -246,8 +251,13 @@ def mock_new():
 
     info = [f"PO <b>{po}</b> trên portal, đơn AMIS <b>{order_no}</b>."]
     recv = {c: val(f"phieu_qty_{c}") for c in codes if val(f"phieu_qty_{c}")}
+    to_zalo = f.get("target") == "zalo"
     if f["send"] != "no" and recv:
+        out_dir = G.DATA / "outgoing" if to_zalo else G.INBOX
+        out_dir.mkdir(parents=True, exist_ok=True)
         mid = G.next_msg_id("t")
+        if to_zalo:  # số phiếu không được trùng với các lần gửi Zalo trước
+            mid = f"t{len(list(out_dir.glob('*_p1.png'))) + 500:03d}"
         so_phieu = f"52099{int(mid[1:]):05d}"
         seal = {"full": {"signature": True}, "nosign": {"signature": False}, "none": None}[f["seal"]]
         blurry = bool(f.get("blurry"))
@@ -258,29 +268,45 @@ def mock_new():
         for p_i, part in enumerate(chunks, start=1):
             fname = f"T{po}_p{p_i}.png"
             G.render_phieu(so_phieu, po, store, part, recv, p_i, n_pages, seal if p_i == n_pages else None, blurry) \
-                .save(G.INBOX / fname)
+                .save(out_dir / fname)
             (G.DATA / "truth" / f"{fname}.json").write_text(json.dumps(
                 G.truth_for(so_phieu, po, store, part, recv, p_i, n_pages, seal, blurry), ensure_ascii=False), encoding="utf-8")
             files.append(fname)
         G.write_truth_index()
         caption = {"inline": f"{store}-10/12", "wrongcap": "8499-10/12"}.get(f["send"])
         now = datetime.now().replace(microsecond=0)
-        G.write_inbox_msg(mid, f["sender"], now, caption, files)
-        if f["send"] == "separate":
-            G.write_inbox_msg(G.next_msg_id("t"), f["sender"], now + timedelta(seconds=30), f"{store}-10/12", [])
-        info.append(f"Đã thả {len(files)} ảnh phiếu <b>{so_phieu}</b> vào inbox "
-                    f"({'mờ, ' if blurry else ''}dấu: {f['seal']}, caption: {f['send']}).")
+        if to_zalo:
+            con.commit()  # PO + đơn AMIS lưu trước, dù gửi Zalo có lỗi
+            group = (f.get("group") or "OBS Test").strip()
+            cap = {"inline": f"{store}-10/12", "separate": f"{store}-10/12", "wrongcap": "8499-10/12"}.get(f["send"])
+            cmd = [sys.executable, "-m", "bot.zalo_send", "--group", group, *([ "--caption", cap] if cap else []),
+                   *[str(out_dir / x) for x in files]]
+            try:
+                r = subprocess.run(cmd, cwd=str(Path(__file__).resolve().parent.parent), capture_output=True,
+                                   text=True, encoding="utf-8", errors="replace", timeout=300)
+                log, ok = (r.stdout + r.stderr).strip(), r.returncode == 0
+            except subprocess.TimeoutExpired:
+                log, ok = "Quá 5 phút (chưa quét QR?)", False
+            info.append(f"{'✓ Đã gửi' if ok else '✗ LỖI gửi'} {len(files)} ảnh phiếu <b>{so_phieu}</b> vào Zalo nhóm "
+                        f"<b>{group}</b>.<pre style='background:#f6f6f6;padding:8px'>{log[-2000:]}</pre>")
+        else:
+            G.write_inbox_msg(mid, f["sender"], now, caption, files)
+            if f["send"] == "separate":
+                G.write_inbox_msg(G.next_msg_id("t"), f["sender"], now + timedelta(seconds=30), f"{store}-10/12", [])
+            info.append(f"Đã thả {len(files)} ảnh phiếu <b>{so_phieu}</b> vào inbox "
+                        f"({'mờ, ' if blurry else ''}dấu: {f['seal']}, caption: {f['send']}).")
     con.commit()
     imgs = "".join(f'<img src="/mock/img/{x}" width="420" style="margin:6px;border:1px solid #ccc">'
                    for x in (files if f["send"] != "no" and recv else []))
     return page("Tạo đơn test (giả lập)", "#7c3aed", "Đã tạo", f"""<h2>Đã tạo</h2><p>{'<br>'.join(info)}</p>{imgs}
-      <p>Tiếp theo: mở <a href="http://127.0.0.1:5050">dashboard</a> → bấm ▶ R1 · đọc ảnh phiếu → ▶ Đọc AMIS + portal → ▶ R2.</p>
+      <p>Tiếp theo: {"poller Zalo (scripts/run_zalo_live.py --sync-dashboard) tự kéo ảnh về inbox rồi chạy R1 + R2; xem" if to_zalo else "mở"} <a href="http://127.0.0.1:5050">dashboard</a>{"" if to_zalo else " → bấm ▶ R1 · đọc ảnh phiếu → ▶ Đọc AMIS + portal → ▶ R2"}.</p>
       <p><a href="/mock/new">＋ Tạo đơn khác</a></p>""")
 
 
 @app.route("/mock/img/<path:name>")
 def mock_img(name):
-    return send_from_directory(G.INBOX, name)
+    d = G.INBOX if (G.INBOX / name).exists() else G.DATA / "outgoing"
+    return send_from_directory(d, name)
 
 
 @app.route("/")
