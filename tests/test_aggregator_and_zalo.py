@@ -336,3 +336,25 @@ def test_export_messages_to_inbox(tmp_path: Path):
     assert data["id"] == "bb_msg_id_12345"
     assert data["text"] == "8412-10/12"
     assert data["images"] == ["photo1.jpg"]
+
+
+def test_group_zalo_messages_mixed_naive_and_aware_timestamps():
+    items = group_zalo_messages(
+        [
+            ZaloRawMessage(
+                message_id="m_naive",
+                sender_id="u1",
+                timestamp=datetime(2026, 12, 10, 8, 0, 0),
+                text="8412-10/12",
+                image_paths=["naive.png"],
+            ),
+            ZaloRawMessage(
+                message_id="m_aware",
+                sender_id="u2",
+                timestamp=datetime(2026, 12, 10, 8, 5, 0, tzinfo=timezone(timedelta(hours=7))),
+                text=None,
+                image_paths=["aware.jpg"],
+            ),
+        ]
+    )
+    assert [i.message_id for i in items] == ["m_naive", "m_aware"]

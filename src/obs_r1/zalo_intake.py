@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from pydantic import BaseModel, Field
@@ -29,6 +29,13 @@ class ZaloIntakeItem(BaseModel):
     album_size: int = 1
 
 
+_DEFAULT_TZ = timezone(timedelta(hours=7))
+
+
+def _as_aware(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=_DEFAULT_TZ)
+
+
 def _has_valid_caption(text: Optional[str]) -> bool:
     if not text:
         return False
@@ -49,7 +56,7 @@ def group_zalo_messages(
     if not messages:
         return []
 
-    ordered = sorted(messages, key=lambda m: m.timestamp)
+    ordered = sorted(messages, key=lambda m: _as_aware(m.timestamp))
 
     # Identify text-only caption messages eligible to pair with nearby captionless photos
     caption_messages: list[ZaloRawMessage] = [
@@ -69,7 +76,7 @@ def group_zalo_messages(
             for cap_msg in caption_messages:
                 if cap_msg.sender_id != msg.sender_id:
                     continue
-                delta = abs((msg.timestamp - cap_msg.timestamp).total_seconds())
+                delta = abs((_as_aware(msg.timestamp) - _as_aware(cap_msg.timestamp)).total_seconds())
                 if delta <= caption_window_seconds and cap_msg.text:
                     if best_match is None or delta < best_match[0]:
                         best_match = (delta, cap_msg.text.strip())
