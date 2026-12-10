@@ -334,4 +334,8 @@ def index():
 
 
 if __name__ == "__main__":
-    app.run(port=int(os.environ.get("MOCK_PORT", "5001")), debug=False)
+    app.run(
+        host=os.environ.get("MOCK_HOST", "127.0.0.1"),
+        port=int(os.environ.get("MOCK_PORT", "5001")),
+        debug=False,
+    )

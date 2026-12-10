@@ -91,7 +91,7 @@ NAV = [("/", "Chờ duyệt"), ("/holds", "HOLD"), ("/phieu", "Phiếu"), ("/po"
 def render(title, body_tpl, **ctx):
     body = render_template_string(body_tpl, **ctx, KIND_VI=KIND_VI, money=lambda x: f"{float(x or 0):,.0f}")
     return render_template_string(LAYOUT, title=title, body=body, nav=NAV, jobs=JOBS,
-                                  mock=os.environ.get("MOCK_BASE", "http://127.0.0.1:5001"))
+                                  mock=os.environ.get("MOCK_PUBLIC_URL") or os.environ.get("MOCK_BASE", "http://127.0.0.1:5001"))
 
 
 def q(sql, args=()):
@@ -313,4 +313,8 @@ def run_job():
 
 
 if __name__ == "__main__":
-    app.run(port=int(os.environ.get("DASHBOARD_PORT", "5050")), debug=False)
+    app.run(
+        host=os.environ.get("DASHBOARD_HOST", "127.0.0.1"),
+        port=int(os.environ.get("DASHBOARD_PORT", "5050")),
+        debug=False,
+    )

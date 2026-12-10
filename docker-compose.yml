@@ -1,0 +1,94 @@
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-obs}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-obs}
+      POSTGRES_DB: ${POSTGRES_DB:-obs}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./obs-bot/db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-obs} -d ${POSTGRES_DB:-obs}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  mock:
+    build: .
+    restart: unless-stopped
+    command: python obs-bot/mock/app.py
+    environment:
+      MOCK_HOST: 0.0.0.0
+      MOCK_PORT: 5001
+      MOCK_DATA: /app/obs-bot/mock/data
+      BOT_DATA: /app/obs-bot/data
+      ZALO_HEADLESS: "1"
+    ports:
+      - "5001:5001"
+    volumes:
+      - inbox_data:/app/obs-bot/mock/data
+      - bot_data:/app/obs-bot/data
+      - zalo_profile:/app/.zalo_profile
+
+  dashboard:
+    build: .
+    restart: unless-stopped
+    command: python obs-bot/dashboard/app.py
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://obs:obs@db:5432/obs}
+      DASHBOARD_HOST: 0.0.0.0
+      DASHBOARD_PORT: 5050
+      MOCK_BASE: ${MOCK_BASE:-http://mock:5001}
+      MOCK_PUBLIC_URL: ${MOCK_PUBLIC_URL:-http://127.0.0.1:5001}
+      BOT_DATA: /app/obs-bot/data
+      INBOX: /app/obs-bot/mock/data/inbox
+      EXTRACTOR: ${EXTRACTOR:-r1}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+    ports:
+      - "5050:5050"
+    volumes:
+      - inbox_data:/app/obs-bot/mock/data
+      - bot_data:/app/obs-bot/data
+
+  poller:
+    build: .
+    restart: unless-stopped
+    command: >
+      python scripts/run_zalo_live.py
+      --group "${ZALO_GROUP:-OBS Test}"
+      --headless
+      --loop
+      --interval-seconds ${POLL_INTERVAL_SECONDS:-30}
+      --sync-dashboard
+      --state-db /app/state/obs_r1_live_state.db
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://obs:obs@db:5432/obs}
+      MOCK_BASE: ${MOCK_BASE:-http://mock:5001}
+      BOT_DATA: /app/obs-bot/data
+      INBOX: /app/obs-bot/mock/data/inbox
+      EXTRACTOR: ${EXTRACTOR:-r1}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+    volumes:
+      - zalo_profile:/app/.zalo_profile
+      - zalo_downloads:/app/downloads
+      - zalo_state:/app/state
+      - inbox_data:/app/obs-bot/mock/data
+      - bot_data:/app/obs-bot/data
+
+volumes:
+  pgdata:
+  inbox_data:
+  bot_data:
+  zalo_profile:
+  zalo_downloads:
+  zalo_state:
