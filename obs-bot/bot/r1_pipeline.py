@@ -19,8 +19,13 @@ from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 from bot import config
 from bot.db import audit, connect
+
+load_dotenv(config.ROOT.parent / ".env")
+load_dotenv(config.ROOT / ".env")
 
 sys.path.insert(0, config.R1_SRC)
 from obs_r1.aggregator import PhieuAggregator  # noqa: E402
@@ -67,9 +72,12 @@ def truth_file(image_path: str) -> Path:
 def extract(item) -> R1PageResult:
     mid = f"{item.message_id}#{item.album_index}"
     if config.EXTRACTOR == "mock":
-        raw = PhieuExtractionRaw.model_validate_json(truth_file(item.image_path).read_text(encoding="utf-8"))
-        return validate_and_triage(raw=raw, source_file=item.image_path, provider="mock", model="truth-json",
-                                   zalo_caption=item.caption, zalo_message_id=mid, received_at=item.timestamp)
+        try:
+            raw = PhieuExtractionRaw.model_validate_json(truth_file(item.image_path).read_text(encoding="utf-8"))
+            return validate_and_triage(raw=raw, source_file=item.image_path, provider="mock", model="truth-json",
+                                       zalo_caption=item.caption, zalo_message_id=mid, received_at=item.timestamp)
+        except (KeyError, FileNotFoundError):
+            pass
     from obs_r1.extractor import PhieuVLMExtractor
 
     return PhieuVLMExtractor().process(item.image_path, item.caption, zalo_message_id=mid, received_at=item.timestamp)

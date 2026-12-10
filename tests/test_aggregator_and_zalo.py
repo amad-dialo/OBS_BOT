@@ -307,3 +307,32 @@ def test_poller_config_cdp_and_auto_sync():
     assert cfg.cdp_url == "http://127.0.0.1:9222"
     assert cfg.auto_click_sync is True
     assert cfg.group_name == "OBS Test"
+
+
+def test_export_messages_to_inbox(tmp_path: Path):
+    import json
+    import sys
+
+    scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+    sys.path.insert(0, str(scripts_dir))
+    from run_zalo_live import export_messages_to_inbox
+
+    src_img = tmp_path / "photo1.jpg"
+    src_img.write_bytes(b"fake-jpg-bytes")
+    inbox = tmp_path / "inbox"
+
+    msg = ZaloRawMessage(
+        message_id="bb_msg_id_12345",
+        sender_id="u1",
+        sender_name="Driver A",
+        timestamp=datetime(2026, 12, 10, 8, 30, tzinfo=timezone(timedelta(hours=7))),
+        text="8412-10/12",
+        image_paths=[str(src_img)],
+    )
+    written = export_messages_to_inbox([msg], inbox)
+    assert len(written) == 1
+    assert (inbox / "photo1.jpg").read_bytes() == b"fake-jpg-bytes"
+    data = json.loads(written[0].read_text(encoding="utf-8"))
+    assert data["id"] == "bb_msg_id_12345"
+    assert data["text"] == "8412-10/12"
+    assert data["images"] == ["photo1.jpg"]

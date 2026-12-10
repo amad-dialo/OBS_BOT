@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 os.chdir(ROOT)
 
-from flask import Flask, abort, flash, redirect, render_template_string, request, send_file, url_for  # noqa: E402
+from flask import Flask, abort, flash, jsonify, redirect, render_template_string, request, send_file, url_for  # noqa: E402
 
 from bot.approve import decide, fix_from_phieu  # noqa: E402
 from bot.db import audit, connect  # noqa: E402
@@ -64,7 +64,24 @@ th{color:#555;font-weight:600}.num{text-align:right;font-variant-numeric:tabular
 <a href="{{mock}}/mock/new" target="_blank" id="new-order">＋ Tạo đơn test</a>
 <form class="jobs" method="post" action="/run">{% for k,(label,_) in jobs.items() %}
 <button name="job" value="{{k}}" id="run-{{k}}">▶ {{label}}</button>{% endfor %}</form></header>
-<main>{% for m in get_flashed_messages() %}<div class="card flash">{{m}}</div>{% endfor %}{{body|safe}}</main></body></html>"""
+<main>{% for m in get_flashed_messages() %}<div class="card flash">{{m}}</div>{% endfor %}{{body|safe}}</main>
+<script>
+(function(){
+  let cur = null;
+  async function check(){
+    try{
+      const r = await fetch('/api/version', {cache:'no-store'});
+      if(!r.ok) return;
+      const d = await r.json();
+      if(cur === null){ cur = d.v; }
+      else if(d.v !== cur){ location.reload(); }
+    }catch(e){}
+  }
+  setInterval(check, 5000);
+  check();
+})();
+</script>
+</body></html>"""
 
 NAV = [("/", "Chờ duyệt"), ("/holds", "HOLD"), ("/phieu", "Phiếu"), ("/po", "PO"), ("/invoices", "Hoá đơn & công nợ"),
        ("/emails", "Email"), ("/audit", "Nhật ký")]
@@ -237,6 +254,15 @@ def audit_page():
 
 
 # ---------------- Chạy bot ----------------
+@app.route("/api/version")
+def api_version():
+    row = q("""SELECT (SELECT coalesce(max(id),0) FROM audit_log) AS a,
+                      (SELECT count(*) FROM r1_pages) AS r,
+                      (SELECT count(*) FROM phieu) AS p,
+                      (SELECT count(*) FROM approvals WHERE status='pending') AS w""")[0]
+    return jsonify({"v": f"{row['a']}:{row['r']}:{row['p']}:{row['w']}"})
+
+
 @app.post("/run")
 def run_job():
     job = request.form["job"]
