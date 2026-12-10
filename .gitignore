@@ -22,6 +22,7 @@ build/
 *.sqlite
 *.sqlite3
 .zalo_profile/
+.zalo_profile.lock
 downloads/
 obs-bot/data/
 obs-bot/mock/data/
