@@ -55,6 +55,7 @@ th{color:#555;font-weight:600}.num{text-align:right;font-variant-numeric:tabular
 .MATCH,.executed,.extracted,.paid,.sent,.READY_FOR_R2{background:#dcfce7;color:#166534}
 .HOLD,.failed,.needs_review{background:#fee2e2;color:#991b1b}.AUTO_CORRECT,.pending,.approved,.issued{background:#fef3c7;color:#92400e}
 .superseded,.rejected,.WAITING{background:#e5e7eb;color:#555}tr.hold td{background:#fff1f2}
+.ZALO_LIVE{background:#dbeafe;color:#1d4ed8}.ZALO_MOCK{background:#f3f4f6;color:#4b5563}
 .btn{border:0;border-radius:5px;padding:6px 12px;cursor:pointer;font-weight:600}.ok{background:#16a34a;color:#fff}
 .no{background:#e5e7eb}.warn{background:#d97706;color:#fff}.flash{background:#eef6ff;border-left:4px solid #2563eb;white-space:pre-wrap;font-family:ui-monospace,monospace;font-size:12px}
 .stats{display:flex;gap:12px}.stat{flex:1}.stat b{font-size:26px;display:block}small{color:#666}
@@ -113,10 +114,33 @@ def pending():
                  (SELECT count(*) FROM approvals WHERE status='pending' AND kind='hold_decision') h,
                  (SELECT count(*) FROM approvals WHERE status='approved') a,
                  (SELECT count(*) FROM invoices) i""")[0]
+    recent_zalo = q("""SELECT z.id AS zid, z.zalo_msg_id,
+                       (z.posted_at AT TIME ZONE 'Asia/Ho_Chi_Minh') AS posted_local,
+                       z.caption, r.so_phieu, r.status AS page_status, r.triage,
+                       p.status AS phieu_status,
+                       (SELECT l.po_no FROM phieu_po_links l WHERE l.phieu_id=p.id ORDER BY l.po_no LIMIT 1) AS po_no,
+                       (SELECT m.outcome FROM match_results m
+                        JOIN phieu_po_links l ON l.po_no=m.po_no
+                        WHERE l.phieu_id=p.id ORDER BY m.run_at DESC LIMIT 1) AS outcome
+                       FROM zalo_messages z
+                       LEFT JOIN r1_pages r ON r.zalo_message_id=z.id
+                       LEFT JOIN phieu p ON p.phieu_no=r.so_phieu
+                       WHERE z.zalo_msg_id LIKE 'bb_msg_id_%%'
+                       ORDER BY z.id DESC LIMIT 5""")
     return render("Chờ duyệt", """
 <div class="stats"><div class="card stat"><b id="stat-pending">{{s.p}}</b>việc chờ duyệt</div>
 <div class="card stat"><b>{{s.h}}</b>HOLD cần quyết · <a href="/holds">xem</a></div>
 <div class="card stat"><b>{{s.a}}</b>đã duyệt, chờ executor</div><div class="card stat"><b>{{s.i}}</b>hoá đơn đã xuất</div></div>
+{% if recent_zalo %}<div class="card" id="recent-zalo"><h3 style="margin:0 0 8px">Tin Zalo thật vừa nhận gần đây <small>(tự quét mỗi 30s)</small></h3>
+<table><tr><th>Ảnh</th><th>Nhận lúc</th><th>Số phiếu</th><th>PO liên kết</th><th>R1</th><th>R2</th></tr>
+{% for z in recent_zalo %}<tr>
+<td><a href="/img/{{z.zid}}" target="_blank"><img src="/img/{{z.zid}}" width="60"></a></td>
+<td><span class="b ZALO_LIVE">Zalo Live</span><br><small>{{z.posted_local.strftime('%H:%M:%S %d/%m') if z.posted_local else '—'}}</small></td>
+<td><a href="/phieu">{{z.so_phieu or 'Chưa đọc được'}}</a>{% if z.caption %}<br><small>caption: {{z.caption}}</small>{% endif %}</td>
+<td>{% if z.po_no %}{% if z.outcome=='HOLD' %}<a href="/holds#hold-{{z.po_no}}">{{z.po_no}} (xem HOLD)</a>{% elif z.po_no in by_po %}<a href="#po-{{z.po_no}}">{{z.po_no}} (chờ duyệt)</a>{% else %}<a href="/po">{{z.po_no}}</a>{% endif %}{% else %}—{% endif %}</td>
+<td><span class="b {{z.phieu_status or z.triage or 'WAITING'}}">{{z.phieu_status or z.triage or z.page_status or '—'}}</span></td>
+<td>{% if z.outcome %}<span class="b {{z.outcome}}">{{z.outcome}}</span>{% else %}<small>chờ PO/R2</small>{% endif %}</td>
+</tr>{% endfor %}</table></div>{% endif %}
 {% if not by_po %}<div class="card">Không có việc chờ duyệt. Bấm ▶ R2 sau khi có dữ liệu mới.</div>{% endif %}
 {% for po, items in by_po.items() %}<div class="card" id="po-{{po}}">
 <form method="post" action="/decide" style="float:right">{% for a in items %}<input type="hidden" name="id" value="{{a.id}}">{% endfor %}
@@ -131,7 +155,7 @@ def pending():
 {% if a.payload.to %} → {{a.payload.to}}{% endif %}{% if a.payload.missing_to %} <span class="b HOLD">thiếu email</span>{% endif %}</td>
 <td width="180"><form method="post" action="/decide"><input type="hidden" name="id" value="{{a.id}}">
 <button class="btn ok" name="status" value="approved">Duyệt</button> <button class="btn no" name="status" value="rejected">Từ chối</button></form></td></tr>{% endfor %}</table>
-</div>{% endfor %}""", by_po=by_po, s=stats)
+</div>{% endfor %}""", by_po=by_po, s=stats, recent_zalo=recent_zalo)
 
 
 @app.post("/decide")
@@ -180,20 +204,30 @@ def hold_action(hid):
 # ---------------- Phiếu ----------------
 @app.route("/phieu")
 def phieu():
-    rows = q("""SELECT p.*, z.id AS zid, z.caption, z.posted_at,
-                (SELECT string_agg(item_code || ' × ' || qty_received::float, ', ') FROM phieu_lines l WHERE l.phieu_id=p.id) AS lines
-                FROM phieu p JOIN zalo_messages z ON z.id=p.zalo_message_id ORDER BY p.phieu_no""")
-    other = q("""SELECT r.status, r.triage, z.id AS zid, z.caption, z.posted_at FROM r1_pages r
-                 JOIN zalo_messages z ON z.id=r.zalo_message_id WHERE r.status IN ('review','ignored') ORDER BY z.posted_at""")
-    return render("Phiếu", """<div class="card"><h3 style="margin-top:0">Phiếu nhập kho</h3><table>
-<tr><th>Ảnh</th><th>Số phiếu</th><th>Cửa hàng</th><th>Ngày</th><th>Dấu</th><th>Hàng (mã × SL)</th><th>Trạng thái</th></tr>
+    rows = q("""SELECT p.*, z.id AS zid, z.zalo_msg_id, z.caption,
+                (z.posted_at AT TIME ZONE 'Asia/Ho_Chi_Minh') AS posted_local,
+                (SELECT string_agg(item_code || ' × ' || qty_received::float, ', ') FROM phieu_lines l WHERE l.phieu_id=p.id) AS lines,
+                (SELECT string_agg(po_no, ', ' ORDER BY po_no) FROM phieu_po_links k WHERE k.phieu_id=p.id) AS po_list
+                FROM phieu p JOIN zalo_messages z ON z.id=p.zalo_message_id
+                ORDER BY z.id DESC, p.id DESC""")
+    other = q("""SELECT r.status, r.triage, z.id AS zid, z.zalo_msg_id, z.caption,
+                 (z.posted_at AT TIME ZONE 'Asia/Ho_Chi_Minh') AS posted_local
+                 FROM r1_pages r
+                 JOIN zalo_messages z ON z.id=r.zalo_message_id
+                 WHERE r.status IN ('review','ignored') ORDER BY z.id DESC""")
+    return render("Phiếu", """<div class="card"><h3 style="margin-top:0">Phiếu nhập kho <small>(mới nhất lên đầu)</small></h3><table>
+<tr><th>Ảnh</th><th>Nguồn</th><th>Số phiếu / PO</th><th>Cửa hàng</th><th>Ngày</th><th>Dấu</th><th>Hàng (mã × SL)</th><th>Trạng thái</th></tr>
 {% for p in rows %}<tr><td><a href="/img/{{p.zid}}" target="_blank"><img src="/img/{{p.zid}}" width="90"></a></td>
-<td>{{p.phieu_no}}<br><small>caption: {{p.caption or '—'}}</small></td><td>{{p.store_code}}</td><td>{{p.delivery_date}}</td>
+<td>{% if (p.zalo_msg_id or '').startswith('bb_msg_id_') %}<span class="b ZALO_LIVE">Zalo Live</span>{% else %}<span class="b ZALO_MOCK">Mock</span>{% endif %}
+<br><small>{{p.posted_local.strftime('%H:%M:%S %d/%m') if p.posted_local else '—'}}</small></td>
+<td><b>{{p.phieu_no}}</b><br><small>PO: {{p.po_list or '—'}}</small><br><small>caption: {{p.caption or '—'}}</small></td><td>{{p.store_code}}</td><td>{{p.delivery_date}}</td>
 <td>{% if p.has_seal and p.seal_has_signature %}<span class="b MATCH">ĐÃ NHẬN HÀNG</span>{% else %}<span class="b HOLD">thiếu dấu/chữ ký</span>{% endif %}</td>
 <td><small>{{p.lines}}</small></td><td><span class="b {{p.status}}">{{p.status}}</span>{% for r in p.review_reasons %}<br><small>{{r}}</small>{% endfor %}</td></tr>{% endfor %}
 </table></div><div class="card"><h3 style="margin-top:0">Ảnh không phải phiếu / cần người xem</h3><table>
-{% for o in other %}<tr><td><a href="/img/{{o.zid}}" target="_blank"><img src="/img/{{o.zid}}" width="90"></a></td><td>{{o.caption or '—'}}</td>
-<td>{{o.posted_at}}</td><td><span class="b {{'WAITING' if o.status=='ignored' else 'HOLD'}}">{{o.triage}}</span></td></tr>{% endfor %}</table></div>""",
+{% for o in other %}<tr><td><a href="/img/{{o.zid}}" target="_blank"><img src="/img/{{o.zid}}" width="90"></a></td>
+<td>{% if (o.zalo_msg_id or '').startswith('bb_msg_id_') %}<span class="b ZALO_LIVE">Zalo Live</span>{% else %}<span class="b ZALO_MOCK">Mock</span>{% endif %}</td>
+<td>{{o.caption or '—'}}</td>
+<td>{{o.posted_local.strftime('%H:%M:%S %d/%m') if o.posted_local else '—'}}</td><td><span class="b {{'WAITING' if o.status=='ignored' else 'HOLD'}}">{{o.triage}}</span></td></tr>{% endfor %}</table></div>""",
                   rows=rows, other=other)
 
 
@@ -257,10 +291,12 @@ def audit_page():
 @app.route("/api/version")
 def api_version():
     row = q("""SELECT (SELECT coalesce(max(id),0) FROM audit_log) AS a,
+                      (SELECT coalesce(max(id),0) FROM zalo_messages) AS z,
                       (SELECT count(*) FROM r1_pages) AS r,
                       (SELECT count(*) FROM phieu) AS p,
+                      (SELECT coalesce(max(id),0) FROM match_results) AS m,
                       (SELECT count(*) FROM approvals WHERE status='pending') AS w""")[0]
-    return jsonify({"v": f"{row['a']}:{row['r']}:{row['p']}:{row['w']}"})
+    return jsonify({"v": f"{row['a']}:{row['z']}:{row['r']}:{row['p']}:{row['m']}:{row['w']}"})
 
 
 @app.post("/run")

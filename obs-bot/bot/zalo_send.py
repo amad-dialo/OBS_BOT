@@ -131,12 +131,25 @@ async def _run(files: list[Path], caption: str | None, group: str, cdp_url: str,
             print(f"Nối vào Chrome đang mở ({cdp_url}).")
         else:
             PROFILE.mkdir(parents=True, exist_ok=True)
-            ctx = await p.chromium.launch_persistent_context(str(PROFILE), headless=os.environ.get("ZALO_HEADLESS") == "1")
+            is_headless = os.environ.get("ZALO_HEADLESS") == "1"
+            ctx = None
+            last_exc: Exception | None = None
+            for attempt in range(5):
+                try:
+                    ctx = await p.chromium.launch_persistent_context(str(PROFILE), headless=is_headless)
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+                    if attempt == 4:
+                        raise
+                    await asyncio.sleep(4)
+            assert ctx is not None, str(last_exc)
             page = ctx.pages[0] if ctx.pages else await ctx.new_page()
             await page.goto(ZALO_URL, wait_until="domcontentloaded")
             print(f"Không có Chrome CDP ở {cdp_url} -> mở Chromium riêng (profile {PROFILE}).")
         try:
-            await page.bring_to_front()
+            if os.environ.get("ZALO_HEADLESS") != "1":
+                await page.bring_to_front()
             try:
                 await page.wait_for_selector(SEARCH, timeout=45000)
             except Exception:  # noqa: BLE001
