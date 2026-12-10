@@ -24,6 +24,9 @@ from pathlib import Path
 
 from bot import config
 
+sys.path.insert(0, config.R1_SRC)
+from obs_r1.zalo_poller import acquire_profile_lock, recover_backup_modal_if_present  # noqa: E402
+
 GROUP = "OBS Test"
 CDP = "http://127.0.0.1:9222"
 ZALO_URL = os.environ.get("ZALO_URL", "https://chat.zalo.me/")
@@ -116,66 +119,76 @@ async def send_text(page, text: str) -> None:
     await page.wait_for_timeout(1200)
 
 
+async def _send_on_page(page, files: list[Path], caption: str | None, group: str, wait_login: int, headless: bool) -> None:
+    if not headless:
+        await page.bring_to_front()
+    await recover_backup_modal_if_present(page)
+    try:
+        await page.wait_for_selector(SEARCH, timeout=45000)
+    except Exception as exc:  # noqa: BLE001
+        await recover_backup_modal_if_present(page)
+        if await page.locator(SEARCH).count() == 0:
+            if headless or wait_login <= 0:
+                raise RuntimeError(
+                    "Phiên Zalo Web đã hết hạn (yêu cầu quét lại mã QR). Hãy đăng nhập lại Zalo Web cho .zalo_profile."
+                ) from exc
+            print(f"Zalo chưa đăng nhập: quét mã QR trong cửa sổ trình duyệt (chờ tối đa {wait_login} giây)...")
+            await page.wait_for_selector(SEARCH, timeout=wait_login * 1000)
+    await open_group(page, group)
+    await send_images(page, files)
+    print(f"  ✓ Đã gửi {len(files)} ảnh vào nhóm {group!r}")
+    if caption:
+        await send_text(page, caption)
+        print(f"  ✓ Đã gửi caption {caption!r}")
+
+
+async def _dump_send_error(page) -> None:
+    out = config.DATA_DIR
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        await page.screenshot(path=str(out / "zalo_send_error.png"))
+        (out / "zalo_send_dom.html").write_text(await page.content(), encoding="utf-8")
+        print(f"  ! Lỗi. Đã lưu {out / 'zalo_send_error.png'} và {out / 'zalo_send_dom.html'}")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def _run(files: list[Path], caption: str | None, group: str, cdp_url: str, wait_login: int) -> None:
     from playwright.async_api import async_playwright
 
     async with async_playwright() as p:
-        own = None
         if cdp_alive(cdp_url):
             browser = await p.chromium.connect_over_cdp(cdp_url)
             ctx = browser.contexts[0]
             page = next((pg for pg in ctx.pages if "zalo.me" in (pg.url or "")), None)
+            own = None
             if page is None:
                 page = own = await ctx.new_page()
                 await page.goto(ZALO_URL, wait_until="domcontentloaded")
             print(f"Nối vào Chrome đang mở ({cdp_url}).")
+            try:
+                await _send_on_page(page, files, caption, group, wait_login, headless=False)
+            except Exception:
+                await _dump_send_error(page)
+                raise
+            finally:
+                if own is not None:
+                    await own.close()
         else:
             PROFILE.mkdir(parents=True, exist_ok=True)
             is_headless = os.environ.get("ZALO_HEADLESS") == "1"
-            ctx = None
-            last_exc: Exception | None = None
-            for attempt in range(5):
+            async with acquire_profile_lock(PROFILE):
+                ctx = await p.chromium.launch_persistent_context(str(PROFILE), headless=is_headless)
+                page = ctx.pages[0] if ctx.pages else await ctx.new_page()
                 try:
-                    ctx = await p.chromium.launch_persistent_context(str(PROFILE), headless=is_headless)
-                    break
-                except Exception as exc:  # noqa: BLE001
-                    last_exc = exc
-                    if attempt == 4:
-                        raise
-                    await asyncio.sleep(4)
-            assert ctx is not None, str(last_exc)
-            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
-            await page.goto(ZALO_URL, wait_until="domcontentloaded")
-            print(f"Không có Chrome CDP ở {cdp_url} -> mở Chromium riêng (profile {PROFILE}).")
-        try:
-            if os.environ.get("ZALO_HEADLESS") != "1":
-                await page.bring_to_front()
-            try:
-                await page.wait_for_selector(SEARCH, timeout=45000)
-            except Exception:  # noqa: BLE001
-                print(f"Zalo chưa đăng nhập: quét mã QR trong cửa sổ trình duyệt (chờ tối đa {wait_login} giây)...")
-                await page.wait_for_selector(SEARCH, timeout=wait_login * 1000)
-            await open_group(page, group)
-            await send_images(page, files)
-            print(f"  ✓ Đã gửi {len(files)} ảnh vào nhóm {group!r}")
-            if caption:
-                await send_text(page, caption)
-                print(f"  ✓ Đã gửi caption {caption!r}")
-        except Exception:
-            out = config.DATA_DIR
-            out.mkdir(parents=True, exist_ok=True)
-            try:
-                await page.screenshot(path=str(out / "zalo_send_error.png"))
-                (out / "zalo_send_dom.html").write_text(await page.content(), encoding="utf-8")
-                print(f"  ! Lỗi. Đã lưu {out / 'zalo_send_error.png'} và {out / 'zalo_send_dom.html'}")
-            except Exception:  # noqa: BLE001
-                pass
-            raise
-        finally:
-            if own is not None:
-                await own.close()
-            elif not cdp_alive(cdp_url):
-                await ctx.close()
+                    await page.goto(ZALO_URL, wait_until="domcontentloaded")
+                    print(f"Không có Chrome CDP ở {cdp_url} -> mở Chromium riêng (profile {PROFILE}).")
+                    await _send_on_page(page, files, caption, group, wait_login, headless=is_headless)
+                except Exception:
+                    await _dump_send_error(page)
+                    raise
+                finally:
+                    await ctx.close()
 
 
 def send(files: list[Path], caption: str | None = None, group: str = GROUP, cdp_url: str = CDP,

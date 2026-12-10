@@ -179,7 +179,7 @@ async def async_main(args: argparse.Namespace) -> int:
         headless=args.headless,
         cdp_url=args.cdp_url,
         auto_click_sync=args.auto_sync,
-        wait_for_login_seconds=args.wait_login,
+        wait_for_login_seconds=0 if args.headless else args.wait_login,
         dump_dom_path=dump_dom,
     )
     store = SQLiteStateStore(cfg.state_db_path)

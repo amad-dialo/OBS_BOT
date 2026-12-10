@@ -382,3 +382,28 @@ def test_aggregator_handles_mixed_naive_and_aware_received_at():
     h = agg.add_page(p2)
     assert h.revision == 2
     assert h.image_path == "aware.jpg"
+
+
+def test_acquire_profile_lock_serializes_concurrent_callers(tmp_path: Path):
+    import asyncio
+    from obs_r1.zalo_poller import acquire_profile_lock
+
+    profile_dir = tmp_path / ".zalo_profile"
+    events: list[str] = []
+
+    async def worker(name: str, delay: float) -> None:
+        if delay:
+            await asyncio.sleep(delay)
+        async with acquire_profile_lock(profile_dir, timeout_seconds=5.0, poll_interval=0.05):
+            events.append(f"enter:{name}")
+            await asyncio.sleep(0.2)
+            events.append(f"exit:{name}")
+
+    async def runner() -> None:
+        await asyncio.gather(worker("A", 0.0), worker("B", 0.05))
+
+    asyncio.run(runner())
+    assert events in (
+        ["enter:A", "exit:A", "enter:B", "exit:B"],
+        ["enter:B", "exit:B", "enter:A", "exit:A"],
+    )

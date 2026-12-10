@@ -3,10 +3,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import os
 import re
+import sys
+import time
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
-from typing import Awaitable, Callable, Optional
+from typing import AsyncIterator, Awaitable, Callable, Optional
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -28,6 +32,144 @@ _DMY_TIME_RE = re.compile(
 )
 
 _THUMB_QUERY_KEYS = {"w", "h", "width", "height", "quality", "q", "resize", "thumb"}
+
+_BOOTSTRAP_READY_JS = """() =>
+    location.hostname.includes('id.zalo.me') ||
+    !!document.querySelector('#backupModal') ||
+    !!document.querySelector("canvas[class*='qr'], div.qrcode, div[class*='qrcode']") ||
+    !!document.querySelector("input#contact-search-input, input[placeholder*='Tìm kiếm'], input[placeholder*='Tìm'], input[placeholder*='Search']")"""
+
+
+def _try_lock_fd(fd: int) -> bool:
+    if sys.platform == "win32":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    else:
+        import fcntl
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+
+def _unlock_and_close_fd(fd: int) -> None:
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+@asynccontextmanager
+async def acquire_profile_lock(
+    user_data_dir: Path,
+    timeout_seconds: float = 90.0,
+    poll_interval: float = 0.25,
+) -> AsyncIterator[Path]:
+    """Serialize Playwright launches sharing `user_data_dir` across processes via an OS file lock."""
+    resolved = user_data_dir.resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = resolved.parent / f"{resolved.name}.lock"
+
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+    if os.fstat(fd).st_size == 0:
+        os.write(fd, b"0")
+
+    deadline = time.monotonic() + timeout_seconds
+    locked = False
+    try:
+        while True:
+            if _try_lock_fd(fd):
+                locked = True
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Timed out after {timeout_seconds:.0f}s waiting for Zalo profile lock {lock_path}"
+                )
+            await asyncio.sleep(poll_interval)
+        yield lock_path
+    finally:
+        if locked:
+            _unlock_and_close_fd(fd)
+        else:
+            os.close(fd)
+
+
+async def recover_backup_modal_if_present(page) -> bool:
+    """Click 'Tải lại' (and 'Xóa dữ liệu' if it persists) on Zalo Web's #backupModal recovery dialog."""
+    modal = page.locator("#backupModal").first
+    try:
+        if not await modal.is_visible(timeout=1000):
+            return False
+    except Exception:
+        return False
+
+    try:
+        modal_text = (await modal.inner_text()).strip().replace("\n", " | ")
+    except Exception:
+        modal_text = "#backupModal"
+    logger.warning("Zalo Web showed recovery dialog: %s — clicking 'Tải lại'...", modal_text[:200])
+
+    reload_btn = page.locator(".zl-modal__footer div.z--btn--v2:has-text('Tải lại')").first
+    try:
+        if await reload_btn.is_visible(timeout=2000):
+            await reload_btn.click(timeout=5000)
+            await page.wait_for_timeout(2000)
+            try:
+                await page.wait_for_function(_BOOTSTRAP_READY_JS, timeout=20000)
+            except Exception:
+                pass
+    except Exception as exc:
+        logger.warning("Failed clicking 'Tải lại' on Zalo recovery modal: %s", exc)
+
+    try:
+        still_broken = await modal.is_visible(timeout=1500)
+    except Exception:
+        still_broken = False
+
+    if still_broken:
+        logger.warning("Zalo Web recovery dialog persisted — clicking 'Xóa dữ liệu' to rebuild IndexedDB cache...")
+        clear_btn = page.locator(".zl-modal__footer div.z--btn--v2:has-text('Xóa dữ liệu')").first
+        try:
+            if await clear_btn.is_visible(timeout=2000):
+                await clear_btn.click(timeout=5000)
+                await page.wait_for_timeout(1200)
+                # Handle optional second confirmation modal
+                for sel in (
+                    ".zl-modal__footer div.z--btn--v2:has-text('Xóa dữ liệu')",
+                    ".zl-modal__footer div.z--btn--v2:has-text('Xác nhận')",
+                    ".zl-modal__footer div.z--btn--v2:has-text('Đồng ý')",
+                ):
+                    confirm_btn = page.locator(sel).first
+                    try:
+                        if await confirm_btn.is_visible(timeout=1000):
+                            await confirm_btn.click(timeout=3000)
+                            break
+                    except Exception:
+                        continue
+                await page.wait_for_timeout(3000)
+                try:
+                    await page.wait_for_function(_BOOTSTRAP_READY_JS, timeout=30000)
+                except Exception:
+                    pass
+        except Exception as exc:
+            logger.warning("Failed clicking 'Xóa dữ liệu' on Zalo recovery modal: %s", exc)
+    return True
 
 
 class ZaloPollerConfig(BaseModel):
@@ -367,29 +509,28 @@ class ZaloWebPoller:
                     if created_page is not None:
                         await created_page.close()
             else:
-                context = await p.chromium.launch_persistent_context(
-                    user_data_dir=str(self.config.user_data_dir),
-                    headless=self.config.headless,
-                )
-                try:
-                    page = context.pages[0] if context.pages else await context.new_page()
-                    if not self.config.headless:
-                        await page.bring_to_front()
-                    await page.goto(self.config.zalo_url, wait_until="domcontentloaded", timeout=30000)
-                    return await self._prepare_and_scrape(page, context)
-                finally:
-                    await context.close()
+                async with acquire_profile_lock(self.config.user_data_dir):
+                    context = await p.chromium.launch_persistent_context(
+                        user_data_dir=str(self.config.user_data_dir),
+                        headless=self.config.headless,
+                    )
+                    try:
+                        page = context.pages[0] if context.pages else await context.new_page()
+                        if not self.config.headless:
+                            await page.bring_to_front()
+                        await page.goto(self.config.zalo_url, wait_until="domcontentloaded", timeout=30000)
+                        return await self._prepare_and_scrape(page, context)
+                    finally:
+                        await context.close()
 
     async def _prepare_and_scrape(self, page, context) -> list[ZaloRawMessage]:
-        # Wait for Zalo Web bootstrap ("Đang đăng nhập...") to settle to either QR login or chat UI
+        # Wait for Zalo Web bootstrap ("Đang đăng nhập...") to settle to QR login, recovery modal, or chat UI
         try:
-            await page.wait_for_function(
-                """() => location.hostname.includes('id.zalo.me') ||
-                         !!document.querySelector("input#contact-search-input, input[placeholder*='Tìm kiếm'], input[placeholder*='Search']")""",
-                timeout=45000,
-            )
+            await page.wait_for_function(_BOOTSTRAP_READY_JS, timeout=45000)
         except Exception:
             await page.wait_for_timeout(3000)
+
+        await recover_backup_modal_if_present(page)
 
         if await self.check_qr_login_required(page):
             qr_path = self.config.download_dir / f"zalo_qr_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"

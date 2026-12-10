@@ -284,8 +284,8 @@ def mock_new():
             con.commit()  # PO + đơn AMIS lưu trước, dù gửi Zalo có lỗi
             group = (f.get("group") or "OBS Test").strip()
             cap = {"inline": f"{store}-10/12", "separate": f"{store}-10/12", "wrongcap": "8499-10/12"}.get(f["send"])
-            cmd = [sys.executable, "-m", "bot.zalo_send", "--group", group, *(["--caption", cap] if cap else []),
-                   *[str(out_dir / x) for x in files]]
+            cmd = [sys.executable, "-m", "bot.zalo_send", "--group", group, "--wait-login", "0",
+                   *(["--caption", cap] if cap else []), *[str(out_dir / x) for x in files]]
             env = {**os.environ, "ZALO_HEADLESS": os.environ.get("ZALO_HEADLESS", "1"), "PYTHONIOENCODING": "utf-8"}
             try:
                 r = subprocess.run(cmd, cwd=str(Path(__file__).resolve().parent.parent), env=env, capture_output=True,
