@@ -358,3 +358,27 @@ def test_group_zalo_messages_mixed_naive_and_aware_timestamps():
         ]
     )
     assert [i.message_id for i in items] == ["m_naive", "m_aware"]
+
+
+def test_aggregator_handles_mixed_naive_and_aware_received_at():
+    agg = PhieuAggregator()
+    p1 = validate_and_triage(
+        _make_raw(),
+        source_file="naive.png",
+        provider="mock",
+        model="truth-json",
+        zalo_caption="8412-10/12",
+        received_at=datetime(2026, 12, 10, 8, 0, 0),
+    )
+    p2 = validate_and_triage(
+        _make_raw(),
+        source_file="aware.jpg",
+        provider="gemini",
+        model="gemini-3.5-flash-lite",
+        zalo_caption="8412-10/12",
+        received_at=datetime(2026, 12, 10, 9, 0, 0, tzinfo=timezone(timedelta(hours=7))),
+    )
+    agg.add_page(p1)
+    h = agg.add_page(p2)
+    assert h.revision == 2
+    assert h.image_path == "aware.jpg"

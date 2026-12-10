@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from obs_r1.schemas import (
@@ -40,6 +41,13 @@ def _is_usable(page: R1PageResult) -> bool:
     )
 
 
+_DEFAULT_TZ = timezone(timedelta(hours=7))
+
+
+def _as_aware(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=_DEFAULT_TZ)
+
+
 def _should_replace(existing: R1PageResult, incoming: R1PageResult) -> bool:
     """Decide if an incoming retake / late re-send should replace an existing page."""
     existing_seal = _SEAL_STRENGTH_RANK[existing.seal_status]
@@ -55,7 +63,7 @@ def _should_replace(existing: R1PageResult, incoming: R1PageResult) -> bool:
     if incoming_seal >= existing_seal and (incoming_usable or not existing_usable):
         if existing.received_at is None or incoming.received_at is None:
             return True
-        return incoming.received_at >= existing.received_at
+        return _as_aware(incoming.received_at) >= _as_aware(existing.received_at)
 
     return False
 
