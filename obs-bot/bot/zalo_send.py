@@ -27,7 +27,12 @@ from pathlib import Path
 from bot import config
 
 sys.path.insert(0, config.R1_SRC)
-from obs_r1.zalo_poller import acquire_profile_lock, recover_backup_modal_if_present  # noqa: E402
+from obs_r1.zalo_poller import (  # noqa: E402
+    acquire_profile_lock,
+    is_group_open,
+    open_exact_group,
+    recover_backup_modal_if_present,
+)
 
 GROUP = "OBS Test"
 CDP = "http://127.0.0.1:9222"
@@ -49,31 +54,10 @@ def cdp_alive(url: str) -> bool:
         return False
 
 
-def _norm_ws(s: str | None) -> str:
-    return " ".join((s or "").replace("\xa0", " ").split())
-
-
-async def _is_group_open(page, group: str) -> bool:
-    target = _norm_ws(group)
-    try:
-        header = page.locator("header, #header, .header-title").first
-        if await header.count() and target in _norm_ws(await header.inner_text(timeout=2000)):
-            return True
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        trailer = await page.locator("#richInput").first.get_attribute("data-trailer")
-        if target in _norm_ws(trailer):
-            return True
-    except Exception:  # noqa: BLE001
-        pass
-    return False
-
-
 async def open_group(page, group: str) -> None:
-    """Mở đúng nhóm theo TÊN CHÍNH XÁC. Không tìm thấy -> dừng (không đoán, tránh gửi nhầm nhóm)."""
+    """Mở đúng nhóm theo TÊN CHÍNH XÁC ('OBS Test' không khớp 'OBS Test cũ'). Không thấy -> dừng, không gửi."""
     try:  # Đang đứng sẵn trong nhóm?
-        if await _is_group_open(page, group) and await page.locator("#messageViewContainer").first.is_visible(timeout=800):
+        if await is_group_open(page, group) and await page.locator("#messageViewContainer").first.is_visible(timeout=800):
             return
     except Exception:  # noqa: BLE001
         pass
@@ -81,21 +65,7 @@ async def open_group(page, group: str) -> None:
     await box.click(timeout=15000)
     await box.fill(group)
     await page.wait_for_timeout(1800)
-    for sel in (f"div[id^='group-item-']:has-text('{group}')", f"div.conv-item:has-text('{group}')",
-                f"p.contact:text-is('{group}')", f"text='{group}'"):
-        loc = page.locator(sel).first
-        try:
-            if await loc.is_visible(timeout=2500):
-                await loc.click(timeout=5000)
-                await page.wait_for_timeout(2500)
-                if not await _is_group_open(page, group):
-                    raise RuntimeError(f"Mở nhầm hội thoại (tiêu đề không có {group!r}) -> dừng, không gửi.")
-                return
-        except RuntimeError:
-            raise
-        except Exception:  # noqa: BLE001
-            continue
-    raise RuntimeError(f"Không thấy nhóm {group!r} trong Zalo. Tạo nhóm test tên đúng như vậy rồi chạy lại.")
+    await open_exact_group(page, group)
 
 
 async def _find_image_file_input(page):
@@ -216,7 +186,8 @@ async def send_images(page, files: list[Path]) -> None:
             await page.wait_for_timeout(1500)
             return
         await page.wait_for_timeout(500)
-    print("  ! Không xác nhận được ảnh đã lên (có thể vẫn đang tải). Kiểm tra trong Zalo.")
+    raise RuntimeError("Không xác nhận được ảnh đã lên nhóm sau 30 giây -> DỪNG, không gửi caption "
+                       "(tránh caption lẻ không có ảnh). Kiểm tra trong Zalo rồi gửi lại.")
 
 
 async def send_text(page, text: str) -> None:

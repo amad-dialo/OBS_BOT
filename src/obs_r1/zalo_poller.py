@@ -110,8 +110,16 @@ async def acquire_profile_lock(
             os.close(fd)
 
 
+class ZaloNeedsHumanError(RuntimeError):
+    """Zalo Web is stuck in a state the bot must not fix on its own (e.g. would need 'Xóa dữ liệu')."""
+
+
 async def recover_backup_modal_if_present(page) -> bool:
-    """Click 'Tải lại' (and 'Xóa dữ liệu' if it persists) on Zalo Web's #backupModal recovery dialog."""
+    """Click 'Tải lại' on Zalo Web's #backupModal recovery dialog.
+
+    Never clicks 'Xóa dữ liệu': that wipes Zalo Web's local data in the browser (with CDP this is the user's
+    own Chrome). If 'Tải lại' does not clear the dialog, raise ZaloNeedsHumanError so a person decides.
+    """
     modal = page.locator("#backupModal").first
     try:
         if not await modal.is_visible(timeout=1000):
@@ -143,33 +151,72 @@ async def recover_backup_modal_if_present(page) -> bool:
         still_broken = False
 
     if still_broken:
-        logger.warning("Zalo Web recovery dialog persisted — clicking 'Xóa dữ liệu' to rebuild IndexedDB cache...")
-        clear_btn = page.locator(".zl-modal__footer div.z--btn--v2:has-text('Xóa dữ liệu')").first
-        try:
-            if await clear_btn.is_visible(timeout=2000):
-                await clear_btn.click(timeout=5000)
-                await page.wait_for_timeout(1200)
-                # Handle optional second confirmation modal
-                for sel in (
-                    ".zl-modal__footer div.z--btn--v2:has-text('Xóa dữ liệu')",
-                    ".zl-modal__footer div.z--btn--v2:has-text('Xác nhận')",
-                    ".zl-modal__footer div.z--btn--v2:has-text('Đồng ý')",
-                ):
-                    confirm_btn = page.locator(sel).first
-                    try:
-                        if await confirm_btn.is_visible(timeout=1000):
-                            await confirm_btn.click(timeout=3000)
-                            break
-                    except Exception:
-                        continue
-                await page.wait_for_timeout(3000)
-                try:
-                    await page.wait_for_function(_BOOTSTRAP_READY_JS, timeout=30000)
-                except Exception:
-                    pass
-        except Exception as exc:
-            logger.warning("Failed clicking 'Xóa dữ liệu' on Zalo recovery modal: %s", exc)
+        logger.error("Zalo Web recovery dialog persisted after 'Tải lại'. NOT clicking 'Xóa dữ liệu' — needs a person.")
+        raise ZaloNeedsHumanError(
+            "Zalo Web vẫn hiện hộp thoại khôi phục sau khi bấm 'Tải lại'. Bot KHÔNG tự bấm 'Xóa dữ liệu' "
+            "(sẽ xoá dữ liệu Zalo Web trên trình duyệt). Mở Zalo Web và tự xử lý, rồi chạy lại."
+        )
     return True
+
+
+def _norm_ws(s: Optional[str]) -> str:
+    return " ".join((s or "").replace("\xa0", " ").split())
+
+
+def group_title_matches(title_text: Optional[str], group: str) -> bool:
+    """True only if one LINE of the chat header equals the group name exactly (after whitespace normalising).
+    'OBS Test' must not match 'OBS Test cũ' or 'Khách – OBS Test'."""
+    target = _norm_ws(group)
+    return bool(target) and any(_norm_ws(line) == target for line in (title_text or "").splitlines())
+
+
+def group_trailer_matches(trailer: Optional[str], group: str) -> bool:
+    """#richInput data-trailer looks like 'Nhập @, tin nhắn tới OBS Test' -> compare the part after 'tới'/'to'."""
+    m = re.search(r"(?:tới|to)\s+(.+)$", _norm_ws(trailer), re.I)
+    return bool(m) and m.group(1).strip() == _norm_ws(group)
+
+
+
+
+async def is_group_open(page, group: str) -> bool:
+    """Exact check that the open conversation is `group` (header line, or #richInput data-trailer)."""
+    try:
+        header = page.locator("header, #header, .header-title").first
+        if await header.count() and group_title_matches(await header.inner_text(timeout=2000), group):
+            return True
+    except Exception:
+        pass
+    try:
+        if group_trailer_matches(await page.locator("#richInput").first.get_attribute("data-trailer"), group):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+async def open_exact_group(page, group: str) -> None:
+    """Click the search result whose name is EXACTLY `group`, then verify. Never guesses a near match."""
+    # innerText (not textContent) keeps line breaks between the name and the last-message preview,
+    # so we can require one whole line to equal the group name.
+    items = page.locator("div[id^='group-item-'], div.conv-item, p.contact")
+    try:
+        await items.first.wait_for(state="visible", timeout=5000)
+    except Exception:
+        pass
+    for i in range(min(await items.count(), 30)):
+        item = items.nth(i)
+        try:
+            if not await item.is_visible() or not group_title_matches(await item.inner_text(timeout=1000), group):
+                continue
+            await item.click(timeout=5000)
+            await page.wait_for_timeout(2500)
+            if await is_group_open(page, group):
+                return
+        except Exception:
+            continue
+    raise RuntimeError(
+        f"Không mở được đúng nhóm Zalo {group!r} (tên phải khớp chính xác). Dừng, không đọc/gửi nhóm khác."
+    )
 
 
 class ZaloPollerConfig(BaseModel):
@@ -564,8 +611,7 @@ class ZaloWebPoller:
             mv_loc = page.locator("#messageViewContainer").first
             if await header_loc.count() > 0 and await mv_loc.is_visible(timeout=800):
                 header_txt = await header_loc.inner_text()
-                norm = lambda s: " ".join((s or "").replace("\xa0", " ").split())
-                if norm(self.config.group_name) in norm(header_txt):
+                if group_title_matches(header_txt, self.config.group_name):
                     already_in_group = True
         except Exception:
             already_in_group = False
@@ -576,26 +622,8 @@ class ZaloWebPoller:
             await search_box.fill(self.config.group_name)
             await page.wait_for_timeout(1800)
 
-            group_selectors = (
-                f"div[id^='group-item-']:has-text('{self.config.group_name}')",
-                f"div.conv-item:has-text('{self.config.group_name}')",
-                f"p.contact:text-is('{self.config.group_name}')",
-                f"text={self.config.group_name}",
-            )
-            clicked = False
-            for sel in group_selectors:
-                try:
-                    loc = page.locator(sel).first
-                    if await loc.is_visible(timeout=2500):
-                        await loc.click(timeout=5000)
-                        clicked = True
-                        break
-                except Exception:
-                    continue
-            if not clicked:
-                await page.locator(f"text={self.config.group_name}").first.click(timeout=10000)
+            await open_exact_group(page, self.config.group_name)
 
-            await page.wait_for_timeout(2500)
 
         # Scope strictly to chat bubbles so nested UI controls (reaction buttons, overlays) are never scraped
         msg_nodes = []

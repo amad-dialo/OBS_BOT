@@ -407,3 +407,17 @@ def test_acquire_profile_lock_serializes_concurrent_callers(tmp_path: Path):
         ["enter:A", "exit:A", "enter:B", "exit:B"],
         ["enter:B", "exit:B", "enter:A", "exit:A"],
     )
+
+
+def test_group_name_matching_is_exact():
+    from obs_r1.zalo_poller import group_title_matches, group_trailer_matches
+
+    assert group_title_matches("OBS Test\n3 thành viên", "OBS Test")
+    assert group_title_matches("OBS  Test", "OBS Test")
+    assert not group_title_matches("OBS Test cũ", "OBS Test")
+    assert not group_title_matches("Khách – OBS Test", "OBS Test")
+    assert group_trailer_matches("Nhập @, tin nhắn tới OBS Test", "OBS Test")
+    assert not group_trailer_matches("Nhập @, tin nhắn tới OBS Test cũ", "OBS Test")
+    assert not group_trailer_matches("Nhập @, tin nhắn tới Khách – OBS Test", "OBS Test")
+    assert group_title_matches("OBS Test\nẢnh · 10:42", "OBS Test")
+    assert not group_title_matches("OBS Test cũ\nẢnh · 10:42", "OBS Test")

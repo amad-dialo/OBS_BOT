@@ -193,6 +193,28 @@ def sync_phieu(cur) -> list[dict]:
     return log
 
 
+def upgrade_mock_to_live(cur, existing: dict, it, msg_key: str) -> None:
+    """Gắn bản ghi ảnh mock vào tin Zalo thật + chấm lại R1 theo caption/giờ mới, để sync_phieu dựng lại phiếu."""
+    cur.execute("""UPDATE zalo_messages SET zalo_msg_id=%s, posted_at=%s, sender=%s, caption=%s, image_path=%s
+                   WHERE id=%s""",
+                (msg_key, it.timestamp, it.sender_id, it.caption, it.image_path, existing["id"]))
+    cur.execute("SELECT id, result FROM r1_pages WHERE zalo_message_id=%s", (existing["id"],))
+    row = cur.fetchone()
+    if row:
+        old = R1PageResult.model_validate(row["result"])
+        new = validate_and_triage(raw=old.raw, source_file=it.image_path, provider=old.provider, model=old.model,
+                                  zalo_caption=it.caption, zalo_message_id=msg_key, received_at=it.timestamp)
+        st = page_status(new)
+        cur.execute("""UPDATE r1_pages SET triage=%s, status=%s, result=%s WHERE id=%s""",
+                    (new.status.value, st, new.model_dump_json(), row["id"]))
+        # Các trang khác của cùng phiếu cũng phải dựng lại -> đưa về 'pending'
+        if new.raw.so_phieu:
+            cur.execute("UPDATE r1_pages SET status='pending' WHERE so_phieu=%s AND status='assembled'",
+                        (new.raw.so_phieu,))
+    audit(cur, ACTOR, "zalo_live_upgraded_mock", "zalo_messages", existing["id"],
+          {"new_zalo_msg_id": msg_key, "old_zalo_msg_id": existing["zalo_msg_id"], "caption": it.caption})
+
+
 def run() -> dict:
     inbox = config.INBOX
     if not inbox.exists():
@@ -217,24 +239,13 @@ def run() -> dict:
                 is_live = it.message_id.startswith("bb_msg_id_")
                 existing_is_live = (existing["zalo_msg_id"] or "").startswith("bb_msg_id_")
                 if is_live and not existing_is_live:
-                    cur.execute(
-                        """UPDATE zalo_messages
-                           SET zalo_msg_id=%s, posted_at=%s, sender=%s, caption=%s, image_path=%s
-                           WHERE id=%s""",
-                        (msg_key, it.timestamp, it.sender_id, it.caption, it.image_path, existing["id"]),
-                    )
-                    audit(
-                        cur,
-                        ACTOR,
-                        "zalo_live_upgraded_mock",
-                        "zalo_messages",
-                        existing["id"],
-                        {"new_zalo_msg_id": msg_key, "old_zalo_msg_id": existing["zalo_msg_id"]},
-                    )
+                    # Ảnh y hệt (cùng hash) đã vào qua inbox mock, giờ về từ Zalo thật: gắn bản ghi cũ vào tin Zalo,
+                    # rồi CHẤM LẠI R1 với caption/giờ của tin Zalo (nội dung ảnh giống hệt nên không cần đọc lại ảnh).
+                    upgrade_mock_to_live(cur, existing, it, msg_key)
                     seen_ids.add(msg_key)
                     existing["zalo_msg_id"] = msg_key
                     n_new += 1
-                    print(f"  {msg_key:8} {Path(it.image_path).name:16} -> upgraded mock zalo_messages#{existing['id']}")
+                    print(f"  {msg_key:8} {Path(it.image_path).name:16} -> gắn vào ảnh mock zalo_messages#{existing['id']}, chấm lại R1")
                     continue
                 if is_live:
                     cur.execute(
@@ -244,24 +255,16 @@ def run() -> dict:
                         (ACTOR, msg_key),
                     )
                     if not cur.fetchone():
-                        audit(
-                            cur,
-                            ACTOR,
-                            "zalo_duplicate_image_skipped",
-                            "zalo_messages",
-                            existing["id"],
-                            {
-                                "incoming_msg_id": msg_key,
-                                "existing_zalo_msg_id": existing["zalo_msg_id"],
-                                "sha256": sha[:12],
-                            },
-                        )
+                        audit(cur, ACTOR, "zalo_duplicate_image_skipped", "zalo_messages", existing["id"],
+                              {"incoming_msg_id": msg_key, "existing_zalo_msg_id": existing["zalo_msg_id"],
+                               "sha256": sha[:12]})
                 n_dup += 1  # cùng 1 ảnh gửi lại -> không đọc lại, không tốn API
                 continue
             page = extract(it)
             if save_page(cur, it, page):
                 seen_ids.add(msg_key)
-                sha_to_row[sha] = {"id": page.zalo_message_id, "zalo_msg_id": msg_key, "image_sha256": sha}
+                cur.execute("SELECT id FROM zalo_messages WHERE image_sha256=%s", (sha,))
+                sha_to_row[sha] = {"id": cur.fetchone()["id"], "zalo_msg_id": msg_key, "image_sha256": sha}
                 n_new += 1
                 print(f"  {page.zalo_message_id:8} {Path(it.image_path).name:16} caption={it.caption!s:12} -> {page.status.value}")
         audit(cur, ACTOR, "inbox_scan", "inbox", None, {"messages": len(msgs), "images": n_new, "dup_images": n_dup})

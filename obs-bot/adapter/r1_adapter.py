@@ -121,7 +121,11 @@ class Assembled:
 
     def content_hash(self) -> str:
         key = {"lines": self.lines, "seal": [self.has_seal, self.seal_has_signature, self.seal_po_no],
-               "po": self.po_numbers, "date": self.delivery_date, "store": self.store_code}
+               "po": self.po_numbers, "date": self.delivery_date, "store": self.store_code,
+               # Caption + lý do kiểm tra cũng tính: cùng ảnh nhưng caption khác (vd. tin Zalo thật thay tin mock)
+               # phải cập nhật phiếu, không được coi là trùng.
+               "caption": [self.caption_store_code, self.caption_date],
+               "reasons": sorted(r for r in self.review_reasons if r != "RESENT_WITH_CHANGES")}
         return hashlib.sha1(json.dumps(key, sort_keys=True, default=str).encode()).hexdigest()
 
 
