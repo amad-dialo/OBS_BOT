@@ -219,6 +219,37 @@ async def open_exact_group(page, group: str) -> None:
     )
 
 
+
+_HEADLESS_UA_CACHE: dict[str, str] = {}
+
+
+async def launch_zalo_context(p, user_data_dir: Path, headless: bool):
+    """Launch a persistent Chromium context that Zalo accepts in BOTH modes.
+
+    Playwright's default headless uses a separate 'headless shell' binary whose user agent says
+    'HeadlessChrome' — Zalo then treats the saved session as invalid and asks for the QR again.
+    In headless mode we therefore use the FULL Chromium binary (channel='chromium', new headless mode)
+    and replace 'HeadlessChrome' with 'Chrome' in the user agent, so it looks like the window you scanned with.
+    """
+    if not headless:
+        return await p.chromium.launch_persistent_context(user_data_dir=str(user_data_dir), headless=False)
+
+    key = str(user_data_dir)
+    kwargs = dict(user_data_dir=str(user_data_dir), headless=True, channel="chromium",
+                  viewport={"width": 1366, "height": 900}, locale="vi-VN")
+    ua = _HEADLESS_UA_CACHE.get(key)
+    if ua is None:
+        ctx = await p.chromium.launch_persistent_context(**kwargs)
+        page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+        raw_ua = await page.evaluate("navigator.userAgent")
+        ua = raw_ua.replace("HeadlessChrome", "Chrome")
+        _HEADLESS_UA_CACHE[key] = ua
+        if ua == raw_ua:
+            return ctx
+        await ctx.close()
+    return await p.chromium.launch_persistent_context(user_agent=ua, **kwargs)
+
+
 class ZaloPollerConfig(BaseModel):
     user_data_dir: Path = Field(default=Path(".zalo_profile"))
     download_dir: Path = Field(default=Path("downloads/zalo"))
@@ -557,10 +588,7 @@ class ZaloWebPoller:
                         await created_page.close()
             else:
                 async with acquire_profile_lock(self.config.user_data_dir):
-                    context = await p.chromium.launch_persistent_context(
-                        user_data_dir=str(self.config.user_data_dir),
-                        headless=self.config.headless,
-                    )
+                    context = await launch_zalo_context(p, self.config.user_data_dir, self.config.headless)
                     try:
                         page = context.pages[0] if context.pages else await context.new_page()
                         if not self.config.headless:
