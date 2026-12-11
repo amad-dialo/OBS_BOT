@@ -29,6 +29,7 @@ from bot import config
 sys.path.insert(0, config.R1_SRC)
 from obs_r1.zalo_poller import (  # noqa: E402
     acquire_profile_lock,
+    launch_zalo_context,
     is_group_open,
     open_exact_group,
     recover_backup_modal_if_present,
@@ -257,7 +258,7 @@ async def _run(files: list[Path], caption: str | None, group: str, cdp_url: str,
             PROFILE.mkdir(parents=True, exist_ok=True)
             is_headless = os.environ.get("ZALO_HEADLESS") == "1"
             async with acquire_profile_lock(PROFILE):
-                ctx = await p.chromium.launch_persistent_context(str(PROFILE), headless=is_headless)
+                ctx = await launch_zalo_context(p, PROFILE, is_headless)
                 page = ctx.pages[0] if ctx.pages else await ctx.new_page()
                 try:
                     await page.goto(ZALO_URL, wait_until="domcontentloaded")
