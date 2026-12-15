@@ -5,3 +5,4 @@ pillow>=10
 flask>=3
 playwright>=1.48
 python-dotenv>=1.0
+openpyxl>=3.1

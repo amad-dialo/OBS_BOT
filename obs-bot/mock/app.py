@@ -326,11 +326,30 @@ def mock_img(name):
     return send_from_directory(d, name, as_attachment=bool(request.args.get("dl")))
 
 
+@app.route("/mock/bang-ke", methods=["GET", "POST"])
+def mock_bang_ke():
+    """Giả lập kế toán FreshMart+ gửi email bảng kê (gọi mock/make_bang_ke.py)."""
+    msg = ""
+    if request.method == "POST":
+        cmd = [sys.executable, str(Path(__file__).resolve().parent / "make_bang_ke.py")]
+        if request.form.get("kind") == "clean":
+            cmd.append("--clean")
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+        msg = f"<pre style='background:#f6f6f6;padding:8px'>{(r.stdout + r.stderr).strip()}</pre>"
+    n = db().execute("SELECT count(*) FROM amis_invoices").fetchone()[0]
+    return page("Bảng kê FreshMart+ (giả lập)", "#d33", "Bảng kê", f"""<h2>Gửi email bảng kê thanh toán</h2>
+      <p>AMIS giả đang có <b>{n}</b> hoá đơn. Bảng kê lấy các hoá đơn này (cần duyệt + chạy Executor trước để có hoá đơn).</p>
+      <form method="post"><button name="kind" value="errors" id="bk-errors">Gửi bảng kê CÓ LỖI (thiếu / thừa / lệch / trùng)</button>
+      <button name="kind" value="clean" id="bk-clean">Gửi bảng kê ĐÚNG HẾT</button></form>{msg}
+      <p>Tiếp theo: trên <a href="http://127.0.0.1:5050/bang-ke">dashboard</a> bấm <b>▶ R3 · bảng kê</b>.</p>""")
+
+
 @app.route("/")
 def index():
     return page("Hệ thống giả lập", "#555", "Mock", """<ul>
       <li><a href="/amis/orders">AMIS</a></li><li><a href="/portal/pos">Portal FreshMart+</a></li>
-      <li><a href="/mock/new"><b>＋ Tạo đơn test bằng tay</b></a></li></ul>""")
+      <li><a href="/mock/new"><b>＋ Tạo đơn test bằng tay</b></a></li>
+      <li><a href="/mock/bang-ke">Gửi email bảng kê FreshMart+ (cho R3)</a></li></ul>""")
 
 
 if __name__ == "__main__":

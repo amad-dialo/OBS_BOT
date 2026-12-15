@@ -88,6 +88,12 @@ def main():
         sh("-m", "bot.r1_pipeline")
         sh("r2/run_r2.py")
         sh("-m", "bot.executor")
+
+        step("11. R3: FreshMart+ gửi email bảng kê (cài lỗi thiếu / thừa / lệch / trùng) -> R3 so với hoá đơn -> báo cáo")
+        sh("mock/make_bang_ke.py")
+        sh("r3/run_r3.py")
+        step("12. R3 chạy lại: email đã xử lý -> bỏ qua, không gửi báo cáo trùng")
+        sh("r3/run_r3.py")
     finally:
         srv.terminate()
 
@@ -103,6 +109,9 @@ def main():
             print(f"  {r['po_no']}  {r['outcome']:12} {r['reasons']}")
         cur.execute("SELECT kind, status, count(*) n FROM approvals GROUP BY 1,2 ORDER BY 1,2")
         print("Approvals:", [(r["kind"], r["status"], r["n"]) for r in cur.fetchall()])
+        cur.execute("SELECT id, report->'counts' AS c, report->>'ok' AS ok FROM bang_ke ORDER BY id")
+        for b in cur.fetchall():
+            print(f"Bảng kê #{b['id']}: ok={b['ok']} {b['c']}")
     print("Email (file .eml):", len(list(Path(os.environ["BOT_DATA"], "outbox").glob("*.eml"))),
           "->", Path(os.environ["BOT_DATA"], "outbox"))
 

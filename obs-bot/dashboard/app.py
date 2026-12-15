@@ -37,6 +37,7 @@ JOBS = {  # nút trên thanh -> lệnh chạy
     "scrape": ("Đọc AMIS + portal", None),
     "r2": ("R2 · đối chiếu", ["r2/run_r2.py"]),
     "exec": ("Executor · chạy việc đã duyệt", ["-m", "bot.executor"]),
+    "r3": ("R3 · bảng kê", ["r3/run_r3.py"]),
 }
 KIND_VI = {"issue_invoice": "Xuất hoá đơn", "send_invoice_email": "Email hoá đơn → khách",
            "send_phieu_email": "Email phiếu PDF → FreshMart+", "correct_amis_order": "Sửa đơn AMIS",
@@ -85,7 +86,7 @@ th{color:#555;font-weight:600}.num{text-align:right;font-variant-numeric:tabular
 </body></html>"""
 
 NAV = [("/", "Chờ duyệt"), ("/holds", "HOLD"), ("/phieu", "Phiếu"), ("/po", "PO"), ("/invoices", "Hoá đơn & công nợ"),
-       ("/emails", "Email"), ("/audit", "Nhật ký")]
+       ("/bang-ke", "Bảng kê"), ("/emails", "Email"), ("/audit", "Nhật ký")]
 
 
 def render(title, body_tpl, **ctx):
@@ -267,6 +268,37 @@ def invoices():
 <td>{{r.due_date}} <span class="b {{'HOLD' if r.days_left < 0 else 'pending' if r.days_left < 7 else 'MATCH'}}">
 {{'quá hạn %d ngày'|format(-r.days_left) if r.days_left < 0 else 'còn %d ngày'|format(r.days_left)}}</span></td>
 <td class="num">{{money(r.outstanding)}}</td></tr>{% endfor %}</table></div>""", rows=rows, total=total)
+
+
+# ---------------- Bảng kê (R3) ----------------
+@app.route("/bang-ke")
+def bang_ke():
+    rows = q("SELECT * FROM bang_ke ORDER BY id DESC")
+    return render("Bảng kê", """<div class="card"><h3 style="margin-top:0">Bảng kê thanh toán FreshMart+</h3>
+<small>R3 đọc email bảng kê (file Excel), so từng dòng với hoá đơn OBS đã xuất và gửi báo cáo cho kế toán OBS.
+Tạo bảng kê giả: <a href="{{mock}}/mock/bang-ke" target="_blank">{{mock}}/mock/bang-ke</a>, rồi bấm ▶ R3.</small></div>
+{% if not rows %}<div class="card">Chưa có bảng kê nào.</div>{% endif %}
+{% for b in rows %}{% set r = b.report or {} %}<div class="card" id="bk-{{b.id}}">
+<h3 style="margin:0 0 6px">Bảng kê #{{b.id}} · nhận {{b.received_at.strftime('%H:%M %d/%m/%Y')}}
+{% if r.error %}<span class="b HOLD">LỖI</span>{% elif r.ok %}<span class="b MATCH">KHỚP HẾT</span>{% else %}<span class="b HOLD">CÓ CHÊNH LỆCH</span>{% endif %}</h3>
+<small>{{r.subject}} · từ {{r['from']}}</small>
+{% if r.error %}<p style="color:#991b1b">{{r.error}}</p>{% else %}
+<p>{{r.counts.lines}} dòng · khớp <b>{{r.counts.matched}}</b> · lệch tiền <b>{{r.counts.amount_diff}}</b> · thừa <b>{{r.counts.extra}}</b>
+· thiếu <b>{{r.counts.missing}}</b> · trùng <b>{{r.counts.duplicates}}</b> · không đọc được <b>{{r.counts.unreadable}}</b>
+· tổng bảng kê <b>{{money(r.total_bang_ke)}}đ</b></p>
+{% if r.amount_diff %}<h4>Lệch tiền</h4><table><tr><th>Số HĐ</th><th>PO</th><th class="num">Bảng kê</th><th class="num">OBS</th><th class="num">Chênh</th></tr>
+{% for x in r.amount_diff %}<tr class="hold"><td>{{x.invoice_no}}</td><td>{{x.po_no}}</td><td class="num">{{money(x.bang_ke)}}</td><td class="num">{{money(x.obs)}}</td><td class="num">{{money(x.diff)}}</td></tr>{% endfor %}</table>{% endif %}
+{% if r.missing %}<h4>Thiếu — OBS đã xuất, chưa thanh toán, không có trong bảng kê</h4><table><tr><th>Số HĐ</th><th>PO</th><th>Cửa hàng</th><th>Ngày xuất</th><th class="num">Số tiền</th></tr>
+{% for x in r.missing %}<tr class="hold"><td>{{x.invoice_no}}</td><td>{{x.po_no}}</td><td>{{x.store_code}}</td><td>{{x.issue_date}}</td><td class="num">{{money(x.amount)}}</td></tr>{% endfor %}</table>{% endif %}
+{% if r.extra %}<h4>Thừa — bảng kê có, không khớp hoá đơn OBS đang nợ</h4><table><tr><th>Dòng</th><th>Số HĐ</th><th class="num">Số tiền</th><th>Lý do</th></tr>
+{% for x in r.extra %}<tr class="hold"><td>{{x.row}}</td><td>{{x.invoice_no}}</td><td class="num">{{money(x.amount)}}</td><td>{{x.reason}}</td></tr>{% endfor %}</table>{% endif %}
+{% if r.duplicates %}<h4>Trùng dòng</h4><table><tr><th>Số HĐ</th><th>Các dòng</th></tr>
+{% for x in r.duplicates %}<tr class="hold"><td>{{x.invoice_no}}</td><td>{{x.rows|join(', ')}}</td></tr>{% endfor %}</table>{% endif %}
+{% if r.unreadable %}<h4>Không đọc được</h4><table><tr><th>Dòng</th><th>Lý do</th></tr>
+{% for x in r.unreadable %}<tr class="hold"><td>{{x.row}}</td><td>{{x.reason}}</td></tr>{% endfor %}</table>{% endif %}
+{% if r.matched %}<details><summary>{{r.matched|length}} hoá đơn khớp</summary><table><tr><th>Số HĐ</th><th>PO</th><th>Cửa hàng</th><th class="num">Số tiền</th></tr>
+{% for x in r.matched %}<tr><td>{{x.invoice_no}}</td><td>{{x.po_no}}</td><td>{{x.store_code}}</td><td class="num">{{money(x.amount)}}</td></tr>{% endfor %}</table></details>{% endif %}
+{% endif %}</div>{% endfor %}""", rows=rows)
 
 
 @app.route("/emails")
