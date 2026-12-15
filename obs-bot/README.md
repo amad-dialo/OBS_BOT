@@ -48,6 +48,16 @@ Mỗi lần tài xế "gửi" = 1 file `.json` + các ảnh nó nhắc tới, c�
   Lỗi -> `data/zalo_send_error.png` + `data/zalo_send_dom.html`.
 - Playwright vẫn dùng cho AMIS (đọc đơn, sửa số lượng, xuất hoá đơn) và portal FreshMart+ (đọc PO).
 
+## R3 · Kiểm tra bảng kê thanh toán
+- FreshMart+ gửi email "Danh sách bảng kê thanh toán" (file Excel). Bản học: email là file `.eml` trong `mock/data/mailbox/`
+  (đổi bằng biến `BANG_KE_MAILBOX`; bản thật thay bằng IMAP).
+- Tạo bảng kê giả: http://127.0.0.1:5001/mock/bang-ke (có lỗi / đúng hết) hoặc `python mock/make_bang_ke.py [--clean]`.
+  Cần có hoá đơn trước (duyệt + Executor).
+- `python r3/run_r3.py` (hoặc nút ▶ R3 trên dashboard): đọc Excel (tự tìm dòng tiêu đề Số HĐ / Ngày HĐ / Số tiền),
+  so với hoá đơn OBS đang nợ → báo **lệch tiền / thiếu / thừa / trùng / không đọc được** (lệch 0đ là báo).
+- Báo cáo: email nội bộ cho kế toán OBS (gửi luôn, không cần duyệt) + tab **Bảng kê** trên dashboard.
+- Mỗi email chỉ xử lý 1 lần (Message-ID), chạy lại không gửi báo cáo trùng.
+
 ## Dashboard (`dashboard/app.py`, cổng 5050)
 - **Chờ duyệt**: từng PO với bảng so AMIS / PO / phiếu, nút Duyệt / Từ chối / Duyệt cả PO.
 - **HOLD**: lý do + dòng lệch tô đỏ; "Sửa AMIS theo phiếu" (khi chỉ AMIS sai) hoặc "Đã xử lý ngoài hệ thống".
